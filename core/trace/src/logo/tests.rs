@@ -1,7 +1,7 @@
 //! End-to-end tests: synthetic logos made in code, with known geometry, traced and measured.
 
 use crate::{Method, Mode, Raster, TraceError, TraceParams, TraceResult, trace_within};
-use craft_geom::Point;
+use geom::Point;
 use kurbo::{ParamCurve, Shape};
 
 /// A soft, anti-aliased render of `shade` (`Some(colour)` where the shape is), supersampled `ss × ss`

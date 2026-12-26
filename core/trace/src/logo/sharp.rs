@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use super::geom::turning;
-use craft_geom::{Point, Vec2};
+use geom::{Point, Vec2};
 
 /// How sharp corners are found. Lengths are in pixels.
 #[derive(Clone, Copy, Debug)]
