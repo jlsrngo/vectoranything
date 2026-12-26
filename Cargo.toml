@@ -1,7 +1,10 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
+  "core/craft-geom",
+  "core/vectorcraft-trace",
   "core/tracer",
+  "core/enhance",
   "ui",
 ]
 default-members = ["ui"]
@@ -45,6 +48,12 @@ opt-level = 2
 [profile.dev.package.tracer]
 opt-level = 2
 
+[profile.dev.package.vectorcraft-trace]
+opt-level = 2
+
+[profile.dev.package.craft-geom]
+opt-level = 2
+
 [profile.test]
 opt-level = 0
 debug = "line-tables-only"
@@ -55,6 +64,12 @@ opt-level = 0
 debug = 0
 
 [profile.test.package.tracer]
+opt-level = 2
+
+[profile.test.package.vectorcraft-trace]
+opt-level = 2
+
+[profile.test.package.craft-geom]
 opt-level = 2
 
 [profile.release]
