@@ -1,6 +1,6 @@
 //! Small geometry helpers for outlines: resampling, smoothing, corners, line and circle fits.
 
-use craft_geom::Point;
+use geom::Point;
 use kurbo::Vec2;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
