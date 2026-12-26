@@ -1,0 +1,10 @@
+[package]
+name = "craft-geom"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "2D vector drawing kernel carved from storytold/craft-libs for vectorcraft-trace"
+
+[dependencies]
+kurbo = { version = "0.13", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
