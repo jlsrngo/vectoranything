@@ -1,0 +1,13 @@
+[package]
+name = "vectorcraft-trace"
+version = "0.25.3"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "VectorCraft Image Trace engine (vendored from storytold/vectorcraft, image-codec shim)"
+
+[dependencies]
+craft-geom = { path = "../craft-geom" }
+kurbo = { version = "0.13", features = ["serde"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2"
