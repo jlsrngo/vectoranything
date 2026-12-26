@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use craft_geom::{Anchor, AnchorKind, Point, SubPath};
+use geom::{Anchor, AnchorKind, Point, SubPath};
 use kurbo::ParamCurveArea;
 
 use crate::contour::Loop;

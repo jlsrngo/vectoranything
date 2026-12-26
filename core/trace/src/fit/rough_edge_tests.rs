@@ -1,5 +1,5 @@
 //! Black and White below Paths 100 smooths away the bumps of a rough or textured edge.
-use craft_geom::SubPath;
+use geom::SubPath;
 
 use crate::{Raster, TraceParams, TraceResult, trace};
 
@@ -110,12 +110,12 @@ fn a_rough_square_keeps_its_four_corners() {
     let turns = turning(outline);
     assert!(turns < 5.0, "the outline makes {turns:.1} turns, a square one");
     // The jags of the edge are not corners: a few at most beside the square's own four.
-    let corners = outline.anchors.iter().filter(|k| k.kind == craft_geom::AnchorKind::Corner).count();
+    let corners = outline.anchors.iter().filter(|k| k.kind == geom::AnchorKind::Corner).count();
     assert!(corners <= 16, "{corners} corner anchors");
     for (su, sv) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
         let (u, v) = (su * half, sv * half);
         let corner = kurbo::Point::new(c.x + u * a.cos() - v * a.sin(), c.y + u * a.sin() + v * a.cos());
-        let sharp = outline.anchors.iter().any(|k| k.kind == craft_geom::AnchorKind::Corner && k.p.distance(corner) < 4.0);
+        let sharp = outline.anchors.iter().any(|k| k.kind == geom::AnchorKind::Corner && k.p.distance(corner) < 4.0);
         assert!(sharp, "no corner anchor at {corner:?}");
     }
 }
