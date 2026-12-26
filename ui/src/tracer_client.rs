@@ -1,0 +1,226 @@
+#[cfg(feature = "engine")]
+pub use tracer::{PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, target_dimensions};
+
+#[cfg(not(feature = "engine"))]
+pub use stub_types::{PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, target_dimensions};
+
+#[cfg(not(feature = "engine"))]
+mod stub_types {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum UiMode {
+        Color,
+        Gray,
+        Bw,
+    }
+
+    impl UiMode {
+        pub fn label(self) -> &'static str {
+            match self {
+                UiMode::Color => "Warna",
+                UiMode::Gray => "Abu-abu",
+                UiMode::Bw => "Hitam putih",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Preset {
+        Logo,
+        Ilustrasi,
+        Photo,
+        Lineart,
+        Stiker,
+    }
+
+    impl Preset {
+        pub const ALL: &'static [Preset] = &[
+            Preset::Logo,
+            Preset::Ilustrasi,
+            Preset::Photo,
+            Preset::Lineart,
+            Preset::Stiker,
+        ];
+
+        pub fn label(self) -> &'static str {
+            match self {
+                Preset::Logo => "Logo",
+                Preset::Ilustrasi => "Ilustrasi",
+                Preset::Photo => "Foto",
+                Preset::Lineart => "Line art",
+                Preset::Stiker => "Stiker",
+            }
+        }
+
+        pub fn settings(self) -> TraceSettings {
+            match self {
+                Preset::Logo => TraceSettings {
+                    mode: UiMode::Color,
+                    colors: 7,
+                    detail: 76,
+                    smoothing: 40,
+                    threshold: 55,
+                    remove_bg: true,
+                    tol: 38,
+                },
+                Preset::Ilustrasi => TraceSettings {
+                    mode: UiMode::Color,
+                    colors: 12,
+                    detail: 68,
+                    smoothing: 52,
+                    threshold: 55,
+                    remove_bg: false,
+                    tol: 34,
+                },
+                Preset::Photo => TraceSettings {
+                    mode: UiMode::Color,
+                    colors: 18,
+                    detail: 74,
+                    smoothing: 46,
+                    threshold: 55,
+                    remove_bg: false,
+                    tol: 34,
+                },
+                Preset::Lineart => TraceSettings {
+                    mode: UiMode::Bw,
+                    colors: 2,
+                    detail: 82,
+                    smoothing: 22,
+                    threshold: 58,
+                    remove_bg: true,
+                    tol: 40,
+                },
+                Preset::Stiker => TraceSettings {
+                    mode: UiMode::Color,
+                    colors: 8,
+                    detail: 72,
+                    smoothing: 64,
+                    threshold: 55,
+                    remove_bg: true,
+                    tol: 38,
+                },
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct TraceSettings {
+        pub mode: UiMode,
+        pub colors: u32,
+        pub detail: u32,
+        pub smoothing: u32,
+        pub threshold: u32,
+        pub remove_bg: bool,
+        pub tol: u32,
+    }
+
+    impl Default for TraceSettings {
+        fn default() -> Self {
+            Preset::Ilustrasi.settings()
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct PaletteSwatch {
+        pub hex: String,
+        pub pct: f64,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct TraceOutput {
+        pub svg: String,
+        pub width: u32,
+        pub height: u32,
+        pub colors: usize,
+        pub paths: usize,
+        pub shapes: usize,
+        pub bytes: usize,
+        pub transparent: bool,
+        pub palette: Vec<PaletteSwatch>,
+    }
+
+    pub fn target_dimensions(nw: u32, nh: u32, _detail: u32) -> (u32, u32) {
+        (nw.min(800), nh.min(800))
+    }
+}
+
+pub trait TracerClient: Send + Sync {
+    fn trace(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        settings: TraceSettings,
+    ) -> Result<TraceOutput, String>;
+}
+
+#[cfg(feature = "engine")]
+pub struct RealTracer;
+
+#[cfg(feature = "engine")]
+impl TracerClient for RealTracer {
+    fn trace(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        settings: TraceSettings,
+    ) -> Result<TraceOutput, String> {
+        tracer::trace_rgba(rgba, width, height, settings)
+    }
+}
+
+pub struct TracerStub;
+
+impl TracerClient for TracerStub {
+    fn trace(
+        &self,
+        _rgba: &[u8],
+        width: u32,
+        height: u32,
+        settings: TraceSettings,
+    ) -> Result<TraceOutput, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let bg = if settings.remove_bg {
+            String::new()
+        } else {
+            format!(r##"<rect width="{w}" height="{h}" fill="#f4f0e6"/>"##)
+        };
+        let accent = match settings.mode {
+            UiMode::Bw => "#171812",
+            UiMode::Gray => "#52524c",
+            UiMode::Color => "#ff5b2e",
+        };
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">{bg}<circle cx="{cx}" cy="{cy}" r="{r}" fill="{accent}"/><rect x="{rx}" y="{ry}" width="{rw}" height="{rh}" rx="18" fill="#171812" opacity="0.88"/></svg>"##,
+            cx = w / 2,
+            cy = h / 2,
+            r = (w.min(h) / 3).max(12),
+            rx = w / 5,
+            ry = (h * 3) / 5,
+            rw = (w * 3) / 5,
+            rh = h / 6,
+        );
+        let bytes = svg.len();
+        Ok(TraceOutput {
+            svg,
+            width: w,
+            height: h,
+            colors: 2,
+            paths: 2,
+            shapes: 2,
+            bytes,
+            transparent: settings.remove_bg,
+            palette: vec![
+                PaletteSwatch {
+                    hex: accent.to_string(),
+                    pct: 62.0,
+                },
+                PaletteSwatch {
+                    hex: "#171812".to_string(),
+                    pct: 38.0,
+                },
+            ],
+        })
+    }
+}
