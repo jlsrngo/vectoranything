@@ -49,6 +49,7 @@ enum Backdrop {
 enum AiEnhanceMode {
     Auto,
     Off,
+    RestoreLogo,
     Denoise,
     SharpenArt,
 }
@@ -58,6 +59,7 @@ impl AiEnhanceMode {
         match self {
             AiEnhanceMode::Auto => "Auto",
             AiEnhanceMode::Off => "Mati",
+            AiEnhanceMode::RestoreLogo => "Logo",
             AiEnhanceMode::Denoise => "Noise",
             AiEnhanceMode::SharpenArt => "Tajam",
         }
@@ -1771,6 +1773,7 @@ impl VectorAnythingApp {
                                                 [
                                                     AiEnhanceMode::Auto,
                                                     AiEnhanceMode::Off,
+                                                    AiEnhanceMode::RestoreLogo,
                                                     AiEnhanceMode::Denoise,
                                                     AiEnhanceMode::SharpenArt,
                                                 ]
@@ -1803,8 +1806,9 @@ impl VectorAnythingApp {
                                             .child(match self.ai_mode {
                                                 AiEnhanceMode::Auto => "Aktif otomatis hanya untuk gambar kecil/pecah.",
                                                 AiEnhanceMode::Off => "Lewati AI untuk gambar yang sudah tajam.",
-                                                AiEnhanceMode::Denoise => "Real-ESRGAN wdn-x4v3: bersihkan noise & artefak JPEG.",
-                                                AiEnhanceMode::SharpenArt => "Real-ESRGAN anime_6B: rapikan tepi logo/ilustrasi kecil.",
+                                                AiEnhanceMode::RestoreLogo => "Logolabs restorer: pulihkan logo/flat-art dari JPEG/blur (76 MB, 1×).",
+                                                AiEnhanceMode::Denoise => "Real-ESRGAN wdn-x4v3: bersihkan noise & artefak JPEG (4.9 MB, 4×).",
+                                                AiEnhanceMode::SharpenArt => "Real-ESRGAN anime_6B: rapikan tepi logo/ilustrasi kecil (8.6 MB, 4×).",
                                             }),
                                     )
                                     .child(
@@ -2918,6 +2922,7 @@ fn apply_ai_enhance(
     let kind = match mode {
         AiEnhanceMode::Auto => recommend_model(&rgba, w, h),
         AiEnhanceMode::Off => None,
+        AiEnhanceMode::RestoreLogo => Some(ModelKind::RestoreLogo),
         AiEnhanceMode::Denoise => Some(ModelKind::Denoise),
         AiEnhanceMode::SharpenArt => Some(ModelKind::SharpenArt),
     };
@@ -2926,8 +2931,9 @@ fn apply_ai_enhance(
         if is_auto && !enhancer.model_path(k).is_file() {
             // fall through to optional remove_bg
         } else {
-            // Single-tile caps keep CPU/iGPU inference responsive (1.3s Denoise, ~3.5s SharpenArt).
+            // Single-tile caps keep CPU/iGPU inference responsive (1.3s Denoise, ~3.5s SharpenArt, ~5s RestoreLogo).
             let max_sr_side: u32 = match k {
+                ModelKind::RestoreLogo => 256,
                 ModelKind::SharpenArt => 192,
                 _ => 256,
             };

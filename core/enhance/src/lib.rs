@@ -412,8 +412,10 @@ pub fn recommend_model(rgba: &[u8], width: u32, height: u32) -> Option<ModelKind
     if !low_res && !blocky {
         return None;
     }
+    // Prefer RestoreLogo (1×, 76 MB, nearly lossless on clean input, best for logos/line-art)
+    // over SharpenArt/Denoise (4× upscalers, degrade clean input to ~29 dB).
     Some(if looks_flat_or_mono(rgba, w, h) {
-        ModelKind::SharpenArt
+        ModelKind::RestoreLogo
     } else {
         ModelKind::Denoise
     })
@@ -516,12 +518,12 @@ mod tests {
 
     #[test]
     fn recommend_model_detects_low_res_and_blocky() {
-        // Small opaque B&W image -> SharpenArt (anime_6B)
+        // Small opaque B&W image -> RestoreLogo (inkvec restorer)
         let mut small = vec![0u8; 184 * 184 * 4];
         for px in small.chunks_exact_mut(4) {
             px[3] = 255;
         }
-        assert_eq!(recommend_model(&small, 184, 184), Some(ModelKind::SharpenArt));
+        assert_eq!(recommend_model(&small, 184, 184), Some(ModelKind::RestoreLogo));
 
         // Large clean image -> None (skip AI)
         let large_clean = vec![240u8; 736 * 735 * 4];
