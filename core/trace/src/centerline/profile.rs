@@ -6,7 +6,7 @@
 //! anywhere on the run from a weighted straight-line fit to the measurements around it, which
 //! follows a taper exactly.
 
-use craft_geom::{Point, SubPath};
+use geom::{Point, SubPath};
 use kurbo::ParamCurve;
 
 /// The least width (px) a profile gives a line, as for a line of one width.

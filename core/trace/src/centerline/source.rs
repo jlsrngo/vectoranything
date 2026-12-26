@@ -2,7 +2,7 @@
 
 mod ring;
 
-use craft_geom::Point;
+use geom::Point;
 use kurbo::Vec2;
 
 use super::graph::Branch;
@@ -647,7 +647,7 @@ pub(super) fn fit(
         })
         .map(|(index, t)| (index, t / length.max(1e-9)));
     Ok(super::CenterlineBranch {
-        path: craft_geom::PathData::single(sub),
+        path: geom::PathData::single(sub),
         width,
         widths,
         sides: vec![],
