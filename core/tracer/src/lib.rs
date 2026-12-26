@@ -260,7 +260,7 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
         ignore_white: drop_white,
         ignore_background: false,
         snap_curves_to_lines: try_logo_mode || (s.mode == UiMode::Bw && s.smoothing < 45),
-        shapes: !use_strokes && (s.mode != UiMode::Color || s.colors <= 12),
+        shapes: !use_strokes,
         auto_grouping: true,
         gradients: s.gradients && s.mode != UiMode::Bw && !try_logo_mode,
         fills: true,
@@ -412,11 +412,12 @@ fn clean_for_trace(raster: &Raster, params: &TraceParams) -> Option<Raster> {
     let a2 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
     trace::denoise(&mut q.labels, w, h, params.noise as usize);
 
-    let flat_repaint = !params.gradients;
-    if !flat_repaint && a1 + a2 == 0 {
+    let flat_interiors = !params.gradients;
+    if !flat_interiors && a1 + a2 == 0 {
         return None;
     }
-    let cleaned_rgba = cleanup::apply_cleaned_labels(&raster.rgba, &initial_labels, &q, flat_repaint);
+    let cleaned_rgba =
+        cleanup::apply_cleaned_labels(&raster.rgba, &initial_labels, &q, w, h, flat_interiors);
     Raster::new(raster.width, raster.height, cleaned_rgba).ok()
 }
 

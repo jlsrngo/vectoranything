@@ -191,28 +191,50 @@ pub(crate) fn absorb_slivers_and_false_hues(
 
 /// Applies cleaned quantized labels back into an RGBA buffer.
 ///
-/// - When `flat_repaint` is `true` (flat color / non-gradient art), all opaque pixels are
-///   snapped to their cleaned palette colors so the downstream vector tracer produces clean,
-///   minimal paths with far fewer anchors.
-/// - When `flat_repaint` is `false` (gradient detection enabled), ONLY pixels whose label
-///   changed during sliver/false-hue cleanup are repainted, preserving smooth original
-///   gradients elsewhere.
+/// - When `flat_interiors` is `true` (flat color / non-gradient art), pixels whose label
+///   changed during sliver/false-hue cleanup AND pure interior pixels (all 3×3 neighbors
+///   share the same label) are snapped to their cleaned palette color, while **all edge /
+///   boundary pixels keep their original smooth anti-aliased RGB values**. This eliminates
+///   1px staircase jaggies on curves and circles while keeping interiors 100% uniform.
+/// - When `flat_interiors` is `false` (gradient detection enabled), ONLY pixels whose label
+///   changed during cleanup are repainted, preserving smooth original gradients elsewhere.
 pub(crate) fn apply_cleaned_labels(
     orig_rgba: &[u8],
     initial_labels: &[u16],
     q: &Quantized,
-    flat_repaint: bool,
+    w: usize,
+    h: usize,
+    flat_interiors: bool,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(orig_rgba.len());
-    for (i, (&init_l, &new_l)) in initial_labels.iter().zip(q.labels.iter()).enumerate() {
-        let p = i * 4;
-        if new_l == TRANSPARENT {
-            out.extend_from_slice(&[255, 255, 255, 0]);
-        } else if flat_repaint || new_l != init_l {
-            let c = q.palette[new_l as usize];
-            out.extend_from_slice(&[c[0], c[1], c[2], orig_rgba[p + 3]]);
-        } else {
-            out.extend_from_slice(&orig_rgba[p..p + 4]);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let p = i * 4;
+            let nl = q.labels[i];
+            if nl == TRANSPARENT {
+                out.extend_from_slice(&[255, 255, 255, 0]);
+                continue;
+            }
+            let changed = nl != initial_labels[i];
+            let mut is_interior = flat_interiors && x > 0 && x + 1 < w && y > 0 && y + 1 < h;
+            if is_interior && !changed {
+                'nbr: for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let ni = ((y as i32 + dy) as usize) * w + ((x as i32 + dx) as usize);
+                        if q.labels[ni] != nl {
+                            is_interior = false;
+                            break 'nbr;
+                        }
+                    }
+                }
+            }
+            if changed || is_interior {
+                let c = q.palette[nl as usize];
+                out.extend_from_slice(&[c[0], c[1], c[2], orig_rgba[p + 3]]);
+            } else {
+                out.extend_from_slice(&orig_rgba[p..p + 4]);
+            }
         }
     }
     out
