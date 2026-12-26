@@ -1,12 +1,11 @@
 //! VectorAnything tracing crate.
 //!
-//! Powered by `vectorcraft-trace` (MIT OR Apache-2.0, carved from `storytold/vectorcraft`),
-//! with edge flood-fill background removal and pure SVG serialization.
+//! Raster-to-SVG tracing backend with edge flood-fill background removal and pure SVG serialization.
 
 mod bg;
 mod svg;
 
-use vectorcraft_trace::{Method, Mode, Palette, Raster, TraceError, TraceParams, trace_within};
+use trace::{Method, Mode, Palette, Raster, TraceError, TraceParams, trace_within};
 
 /// Cap anchor points so huge noisy photos fail cleanly instead of freezing the UI.
 const MAX_ANCHORS: usize = 250_000;
@@ -188,7 +187,7 @@ pub fn target_dimensions(nw: u32, nh: u32, detail: u32) -> (u32, u32) {
     (w, h)
 }
 
-/// Maps UI settings to `vectorcraft_trace::TraceParams`.
+/// Maps UI settings to `trace::TraceParams`.
 pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TraceParams {
     let s = settings.clamped();
     let detail = s.detail as f64;
@@ -227,7 +226,7 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
             Method::Abutting
         },
         // Non-white backgrounds are handled by `bg::remove_edge_background` before tracing;
-        // for B&W mode we also let vectorcraft drop pure white when `remove_bg` is enabled.
+        // for B&W mode we also let trace drop pure white when `remove_bg` is enabled.
         ignore_white: s.mode == UiMode::Bw && s.remove_bg,
         ignore_background: s.mode == UiMode::Bw && s.remove_bg,
         snap_curves_to_lines: s.mode == UiMode::Bw || s.colors <= 8,
@@ -239,7 +238,7 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
     }
 }
 
-/// Traces RGBA8 pixels into pure SVG + metadata using `vectorcraft-trace`.
+/// Traces RGBA8 pixels into pure SVG + metadata.
 pub fn trace_rgba(
     rgba: &[u8],
     width: u32,
@@ -276,7 +275,7 @@ pub fn trace_rgba(
 
     let raster = Raster::new(width, height, data).map_err(format_trace_error)?;
 
-    // Try VectorCraft's crisp Flat Logo pipeline first on low-color opaque art;
+    // Try crisp Flat Logo pipeline first on low-color opaque art;
     // transparently fall back to Color mode if the image has gradients/photo tones.
     let try_logo = s.mode == UiMode::Color && s.colors <= 8 && !s.remove_bg;
     let params = to_trace_params(s, try_logo);
@@ -400,10 +399,10 @@ mod tests {
     fn traces_sample_photo() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/assets/ladang-poppies.jpg");
         let bytes = std::fs::read(path).expect("sample photo missing");
-        let raw = vectorcraft_trace::Raster::decode(&bytes).expect("decode sample photo");
+        let raw = trace::Raster::decode(&bytes).expect("decode sample photo");
         let s = Preset::Ilustrasi.settings();
         let (tw, th) = target_dimensions(raw.width, raw.height, s.detail);
-        let scaled = vectorcraft_trace::Raster::fitted(&raw, (tw as u64) * (th as u64));
+        let scaled = trace::Raster::fitted(&raw, (tw as u64) * (th as u64));
         let t0 = std::time::Instant::now();
         let out = trace_rgba(&scaled.rgba, scaled.width, scaled.height, s).expect("trace sample photo");
         eprintln!(

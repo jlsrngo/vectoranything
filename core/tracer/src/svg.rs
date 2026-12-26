@@ -1,10 +1,10 @@
-//! Pure SVG serializer for `vectorcraft_trace::TraceResult`.
+//! Pure SVG serializer for `trace::TraceResult`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use craft_geom::{PathData, PathEl};
-use vectorcraft_trace::{TraceResult, TracedGradient, TracedShape};
+use geom::{PathData, PathEl};
+use trace::{TraceResult, TracedGradient, TracedShape};
 
 use crate::{PaletteSwatch, TraceOutput};
 
