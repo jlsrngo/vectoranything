@@ -67,48 +67,58 @@ impl Preset {
         match self {
             Preset::Logo => TraceSettings {
                 mode: UiMode::Color,
-                colors: 7,
-                detail: 76,
-                smoothing: 40,
+                colors: 8,
+                detail: 78,
+                smoothing: 36,
                 threshold: 55,
                 remove_bg: true,
                 tol: 38,
+                gradients: false,
+                centerline: false,
             },
             Preset::Ilustrasi => TraceSettings {
                 mode: UiMode::Color,
-                colors: 12,
-                detail: 68,
-                smoothing: 52,
+                colors: 14,
+                detail: 72,
+                smoothing: 48,
                 threshold: 55,
                 remove_bg: false,
                 tol: 34,
+                gradients: true,
+                centerline: false,
             },
             Preset::Photo => TraceSettings {
                 mode: UiMode::Color,
-                colors: 18,
-                detail: 74,
-                smoothing: 46,
+                colors: 28,
+                detail: 76,
+                smoothing: 44,
                 threshold: 55,
                 remove_bg: false,
                 tol: 34,
+                gradients: true,
+                centerline: false,
             },
             Preset::Lineart => TraceSettings {
                 mode: UiMode::Bw,
                 colors: 2,
-                detail: 82,
+                detail: 84,
                 smoothing: 22,
                 threshold: 55,
                 remove_bg: true,
                 tol: 40,
+                gradients: false,
+                centerline: false,
             },
             Preset::Stiker => TraceSettings {
                 mode: UiMode::Color,
-                colors: 8,
-                detail: 72,
-                smoothing: 64,
+                colors: 10,
+                detail: 74,
+                smoothing: 58,
                 threshold: 55,
                 remove_bg: true,
                 tol: 38,
+                gradients: true,
+                centerline: false,
             },
         }
     }
@@ -123,6 +133,10 @@ pub struct TraceSettings {
     pub threshold: u32,
     pub remove_bg: bool,
     pub tol: u32,
+    /// Detect smooth linear gradients instead of banded color strips.
+    pub gradients: bool,
+    /// Trace thin B&W line art as editable stroked centerlines.
+    pub centerline: bool,
 }
 
 impl Default for TraceSettings {
@@ -133,7 +147,7 @@ impl Default for TraceSettings {
 
 impl TraceSettings {
     pub fn clamped(mut self) -> Self {
-        self.colors = self.colors.clamp(2, 24);
+        self.colors = self.colors.clamp(2, 64);
         self.detail = self.detail.clamp(10, 100);
         self.smoothing = self.smoothing.clamp(0, 100);
         self.threshold = self.threshold.clamp(15, 85);
@@ -161,13 +175,13 @@ pub struct TraceOutput {
     pub palette: Vec<PaletteSwatch>,
 }
 
-/// Computes target working dimensions matching the front end's `preparePixels`.
+/// Computes target working dimensions for tracing.
 pub fn target_dimensions(nw: u32, nh: u32, detail: u32) -> (u32, u32) {
     if nw == 0 || nh == 0 {
         return (0, 0);
     }
     let detail_f = detail.clamp(10, 100) as f64;
-    let max_side = (560.0 + (detail_f / 100.0) * 880.0).round();
+    let max_side = (600.0 + (detail_f / 100.0) * 1000.0).round();
     let n_max = nw.max(nh) as f64;
     let scale = if n_max > max_side {
         max_side / n_max
@@ -196,14 +210,14 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
     // B&W line art needs tighter path fidelity, lower noise cutoff, and sharper corners
     // so fine details (pine needles, holly tips, tiny floral cutouts) don't merge or vanish.
     let (paths, corners, noise) = if s.mode == UiMode::Bw {
-        let p = (56.0 + detail * 0.34 - smoothing * 0.14).clamp(35.0, 92.0);
+        let p = (58.0 + detail * 0.34 - smoothing * 0.14).clamp(35.0, 94.0);
         let c = (92.0 - smoothing * 0.45).clamp(35.0, 96.0);
         let n = (8.0 - (detail - 10.0) * 0.08).round().clamp(1.0, 10.0) as u32;
         (p, c, n)
     } else {
-        let p = (32.0 + detail * 0.42 - smoothing * 0.14).clamp(15.0, 82.0);
+        let p = (34.0 + detail * 0.44 - smoothing * 0.14).clamp(15.0, 86.0);
         let c = (88.0 - smoothing * 0.52).clamp(25.0, 92.0);
-        let n = (24.0 - (detail - 10.0) * 0.22).round().clamp(3.0, 28.0) as u32;
+        let n = (22.0 - (detail - 10.0) * 0.20).round().clamp(2.0, 26.0) as u32;
         (p, c, n)
     };
     let threshold = ((s.threshold as f64 / 100.0) * 255.0).round().clamp(1.0, 254.0) as u8;
@@ -218,15 +232,19 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
     // For B&W and Logo modes, `ignore_white: true` with `ignore_background: false` drops
     // both outer white AND inner white cutouts (letters, stars) as true transparent holes.
     let drop_white = s.remove_bg && (s.mode == UiMode::Bw || try_logo_mode);
+    let use_strokes = s.centerline && s.mode == UiMode::Bw;
+    let palette = if s.mode == UiMode::Color && s.colors >= 32 {
+        Palette::FullTone
+    } else if s.mode == UiMode::Color && s.colors >= 16 {
+        Palette::Automatic
+    } else {
+        Palette::Limited
+    };
 
     TraceParams {
         mode,
         threshold,
-        palette: if s.mode == UiMode::Color && s.colors >= 16 {
-            Palette::Automatic
-        } else {
-            Palette::Limited
-        },
+        palette,
         colors: s.colors,
         color_detail: (detail * 0.9 + 10.0).clamp(20.0, 95.0),
         paths,
@@ -240,10 +258,13 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
         ignore_white: drop_white,
         ignore_background: false,
         snap_curves_to_lines: try_logo_mode || (s.mode == UiMode::Bw && s.smoothing < 45),
-        shapes: s.mode != UiMode::Color || s.colors <= 10,
-        gradients: s.mode == UiMode::Color && s.colors >= 12 && !try_logo_mode,
+        shapes: !use_strokes && (s.mode != UiMode::Color || s.colors <= 12),
+        auto_grouping: true,
+        gradients: s.gradients && s.mode != UiMode::Bw && !try_logo_mode,
         fills: true,
-        strokes: false,
+        strokes: use_strokes,
+        stroke_width: if use_strokes { 14.0 } else { 10.0 },
+        variable_width: false,
         ..TraceParams::default()
     }
 }
@@ -275,7 +296,7 @@ pub fn trace_rgba(
 
     // Snap near-white/near-black JPEG & AI-denoiser residue on logo/B&W artwork so
     // backgrounds don't turn into off-white `#fdfefe` layers or extra dark palette bins.
-    if s.mode == UiMode::Bw || (s.mode == UiMode::Color && s.colors <= 8) {
+    if s.mode == UiMode::Bw || (s.mode == UiMode::Color && s.colors <= 8 && !s.gradients) {
         bg::snap_extremes(&mut data);
     }
 
@@ -314,9 +335,12 @@ pub fn trace_rgba(
         s
     };
 
-    // Try crisp Flat Logo pipeline first on low-color art BEFORE edge flood-fill,
+    // Try crisp Flat Logo pipeline first on low-color non-gradient art BEFORE edge flood-fill,
     // so anti-aliased edge pixels remain intact for sub-pixel curve fitting.
-    let try_logo = eff.mode == UiMode::Color && eff.colors <= 8 && (!eff.remove_bg || near_white_border);
+    let try_logo = eff.mode == UiMode::Color
+        && !eff.gradients
+        && eff.colors <= 8
+        && (!eff.remove_bg || near_white_border);
 
     let bg_removed_by_logo = eff.remove_bg && try_logo && near_white_border;
     if eff.remove_bg && eff.mode != UiMode::Bw && !bg_removed_by_logo {
@@ -447,10 +471,61 @@ mod tests {
     #[test]
     fn target_dimensions_respect_bounds() {
         let (w, h) = target_dimensions(4000, 2000, 68);
-        assert!(w <= 1200 && h < w);
+        assert!(w <= 1400 && h < w);
         let (w2, h2) = target_dimensions(100, 50, 68);
         assert_eq!(w2, 420);
         assert_eq!(h2, 210);
+        let (w3, _) = target_dimensions(4000, 2000, 100);
+        assert_eq!(w3, 1600);
+    }
+
+    #[test]
+    fn centerline_mode_traces_thin_lines_as_strokes() {
+        let (w, h) = (128u32, 128u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        // Draw a 4px wide diagonal stroke across white canvas.
+        for y in 20..108 {
+            for dx in 0..4u32 {
+                let x = (y + dx).min(w - 1);
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = 0;
+                rgba[i + 1] = 0;
+                rgba[i + 2] = 0;
+            }
+        }
+        let s = TraceSettings {
+            centerline: true,
+            ..Preset::Lineart.settings()
+        };
+        let out = trace_rgba(&rgba, w, h, s).unwrap();
+        assert!(out.svg.contains("stroke="), "expected centerline stroke path: {}", out.svg);
+    }
+
+    #[test]
+    fn gradient_mode_emits_linear_gradient_instead_of_bands() {
+        let (w, h) = (160u32, 160u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 20..140 {
+            for x in 20..140 {
+                let t = (x - 20) as f32 / 119.0;
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = (30.0 + 210.0 * t).round() as u8;
+                rgba[i + 1] = (90.0 + 90.0 * (1.0 - t)).round() as u8;
+                rgba[i + 2] = (230.0 - 180.0 * t).round() as u8;
+            }
+        }
+        let s = TraceSettings {
+            gradients: true,
+            colors: 8,
+            remove_bg: true,
+            ..Preset::Logo.settings()
+        };
+        let out = trace_rgba(&rgba, w, h, s).unwrap();
+        assert!(
+            out.svg.contains("<linearGradient"),
+            "expected <linearGradient> when gradients=true: {}",
+            &out.svg[..out.svg.len().min(300)]
+        );
     }
 
     #[test]
