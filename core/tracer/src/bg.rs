@@ -1,0 +1,131 @@
+//! Edge flood-fill background removal with color tolerance.
+
+use std::collections::VecDeque;
+
+/// Returns `(has_opaque, has_transparent)`.
+pub fn alpha_summary(rgba: &[u8]) -> (bool, bool) {
+    let mut has_opaque = false;
+    let mut has_transparent = false;
+    for px in rgba.chunks_exact(4) {
+        if px[3] >= 128 {
+            has_opaque = true;
+        } else {
+            has_transparent = true;
+        }
+        if has_opaque && has_transparent {
+            break;
+        }
+    }
+    (has_opaque, has_transparent)
+}
+
+/// Estimates dominant opaque border color and clears 4-connected regions matching
+/// it within `tol` (0..=100) starting from the image perimeter.
+///
+/// Returns `true` if any pixels were cleared (or the input already had transparency).
+pub fn remove_edge_background(rgba: &mut [u8], w: u32, h: u32, tol: u32) -> bool {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || rgba.len() != w * h * 4 {
+        return false;
+    }
+    let (_, already_transparent) = alpha_summary(rgba);
+    let Some(seed_rgb) = estimate_border_color(rgba, w, h) else {
+        return already_transparent;
+    };
+
+    // Map UI tolerance (0..=100) to RGB Euclidean distance (~10..=130).
+    let max_dist = 10.0 + (tol.min(100) as f32) * 1.2;
+    let max_dist_sq = max_dist * max_dist;
+    let matches = |rgba: &[u8], idx: usize| -> bool {
+        let p = idx * 4;
+        if rgba[p + 3] < 128 {
+            return false;
+        }
+        let dr = rgba[p] as f32 - seed_rgb[0] as f32;
+        let dg = rgba[p + 1] as f32 - seed_rgb[1] as f32;
+        let db = rgba[p + 2] as f32 - seed_rgb[2] as f32;
+        dr * dr + dg * dg + db * db <= max_dist_sq
+    };
+
+    let mut visited = vec![false; w * h];
+    let mut queue = VecDeque::new();
+    let push = |x: usize, y: usize, visited: &mut [bool], queue: &mut VecDeque<usize>, rgba: &[u8]| {
+        let idx = y * w + x;
+        if !visited[idx] && matches(rgba, idx) {
+            visited[idx] = true;
+            queue.push_back(idx);
+        }
+    };
+
+    for x in 0..w {
+        push(x, 0, &mut visited, &mut queue, rgba);
+        if h > 1 {
+            push(x, h - 1, &mut visited, &mut queue, rgba);
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        push(0, y, &mut visited, &mut queue, rgba);
+        if w > 1 {
+            push(w - 1, y, &mut visited, &mut queue, rgba);
+        }
+    }
+
+    let mut cleared = 0usize;
+    while let Some(idx) = queue.pop_front() {
+        rgba[idx * 4 + 3] = 0;
+        cleared += 1;
+        let (x, y) = (idx % w, idx / w);
+        if x > 0 {
+            push(x - 1, y, &mut visited, &mut queue, rgba);
+        }
+        if x + 1 < w {
+            push(x + 1, y, &mut visited, &mut queue, rgba);
+        }
+        if y > 0 {
+            push(x, y - 1, &mut visited, &mut queue, rgba);
+        }
+        if y + 1 < h {
+            push(x, y + 1, &mut visited, &mut queue, rgba);
+        }
+    }
+    already_transparent || cleared > 0
+}
+
+/// Samples perimeter pixels into 4-bit buckets and returns the mean color of the
+/// dominant bucket (handles JPEG-compressed borders cleanly).
+fn estimate_border_color(rgba: &[u8], w: usize, h: usize) -> Option<[u8; 3]> {
+    let mut counts: std::collections::HashMap<u16, (u64, u64, u64, u64)> =
+        std::collections::HashMap::new();
+    let mut sample = |x: usize, y: usize| {
+        let p = (y * w + x) * 4;
+        if rgba[p + 3] < 128 {
+            return;
+        }
+        let (r, g, b) = (rgba[p], rgba[p + 1], rgba[p + 2]);
+        let key = (((r >> 4) as u16) << 8) | (((g >> 4) as u16) << 4) | ((b >> 4) as u16);
+        let entry = counts.entry(key).or_default();
+        entry.0 += r as u64;
+        entry.1 += g as u64;
+        entry.2 += b as u64;
+        entry.3 += 1;
+    };
+
+    for x in 0..w {
+        sample(x, 0);
+        if h > 1 {
+            sample(x, h - 1);
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        sample(0, y);
+        if w > 1 {
+            sample(w - 1, y);
+        }
+    }
+
+    let &(sr, sg, sb, n) = counts.values().max_by_key(|v| v.3)?;
+    if n == 0 {
+        return None;
+    }
+    Some([(sr / n) as u8, (sg / n) as u8, (sb / n) as u8])
+}
