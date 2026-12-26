@@ -46,6 +46,25 @@ enum Backdrop {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiEnhanceMode {
+    Auto,
+    Off,
+    Denoise,
+    SharpenArt,
+}
+
+impl AiEnhanceMode {
+    fn label(self) -> &'static str {
+        match self {
+            AiEnhanceMode::Auto => "Auto",
+            AiEnhanceMode::Off => "Mati",
+            AiEnhanceMode::Denoise => "Noise",
+            AiEnhanceMode::SharpenArt => "Tajam",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToastKind {
     Ok,
     Error,
@@ -83,6 +102,9 @@ pub struct VectorAnythingApp {
     source: Option<LoadedSource>,
     preset: Option<Preset>,
     settings: TraceSettings,
+    ai_mode: AiEnhanceMode,
+    ai_remove_bg: bool,
+    ai_models_ready: usize,
     view: ViewMode,
     backdrop: Backdrop,
     compare_pos: f32,
@@ -192,6 +214,9 @@ impl VectorAnythingApp {
             source: None,
             preset: Some(Preset::Ilustrasi),
             settings: initial,
+            ai_mode: AiEnhanceMode::Auto,
+            ai_remove_bg: false,
+            ai_models_ready: count_ai_models(),
             view: ViewMode::Vector,
             backdrop: Backdrop::Checker,
             compare_pos: 0.5,
@@ -292,6 +317,25 @@ impl VectorAnythingApp {
         self.preset = None;
         if self.source.is_some() {
             self.schedule_trace(30, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_ai_mode(&mut self, mode: AiEnhanceMode, cx: &mut Context<Self>) {
+        if self.ai_mode == mode {
+            return;
+        }
+        self.ai_mode = mode;
+        if self.source.is_some() {
+            self.schedule_trace(20, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_ai_remove_bg(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.ai_remove_bg = checked;
+        if self.source.is_some() {
+            self.schedule_trace(20, cx);
         }
         cx.notify();
     }
@@ -555,6 +599,8 @@ impl VectorAnythingApp {
         self.tracing = true;
         self.trace_error = None;
         let settings = self.settings;
+        let ai_mode = self.ai_mode;
+        let ai_remove_bg = self.ai_remove_bg;
         let tracer = self.tracer.clone();
         let export_base = src.export_base.clone();
         let raw_bytes = src.raw_bytes.clone();
@@ -575,8 +621,14 @@ impl VectorAnythingApp {
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
-                    let (rgba, w, h) =
+                    let (mut rgba, mut w, mut h) =
                         prepare_pixels(&raw_bytes, src_w, src_h, src_fmt, svg_rgba, settings.detail)?;
+                    if ai_mode != AiEnhanceMode::Off || ai_remove_bg {
+                        let (er, ew, eh) = apply_ai_enhance(rgba, w, h, ai_mode, ai_remove_bg, settings.detail)?;
+                        rgba = er;
+                        w = ew;
+                        h = eh;
+                    }
                     let output = tracer.trace(&rgba, w, h, settings)?;
                     let rendered =
                         Image::from_bytes(ImageFormat::Svg, output.svg.as_bytes().to_vec())
@@ -1634,7 +1686,126 @@ impl VectorAnythingApp {
                                     s.tol.to_string(),
                                     &self.tol_slider,
                                 ))
-                            }),
+                            })
+                            // Separator
+                            .child(div().h(px(1.)).bg(theme::line()))
+                            // AI preprocessing (ONNX local)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::ink())
+                                                    .child("Peningkat AI (lokal)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .font_features(theme::tabular_nums())
+                                                    .text_color(if self.ai_models_ready > 0 {
+                                                        theme::status_green()
+                                                    } else {
+                                                        theme::orange()
+                                                    })
+                                                    .child(format!("{}/3 model", self.ai_models_ready)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .p(px(3.))
+                                            .rounded(px(11.))
+                                            .bg(theme::paper_2())
+                                            .border_1()
+                                            .border_color(theme::line())
+                                            .flex()
+                                            .gap(px(3.))
+                                            .children(
+                                                [
+                                                    AiEnhanceMode::Auto,
+                                                    AiEnhanceMode::Off,
+                                                    AiEnhanceMode::Denoise,
+                                                    AiEnhanceMode::SharpenArt,
+                                                ]
+                                                .into_iter()
+                                                    .map(|m| {
+                                                        let active = self.ai_mode == m;
+                                                        div()
+                                                            .id(ElementId::Name(format!("ai-{}", m.label()).into()))
+                                                            .cursor_pointer()
+                                                            .flex_1()
+                                                            .py(px(6.))
+                                                            .rounded(px(8.))
+                                                            .bg(if active { theme::ink() } else { rgba(0x00000000) })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(10.5))
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(if active { theme::paper() } else { theme::muted() })
+                                                            .on_click(cx.listener(move |this, _, _, cx| this.set_ai_mode(m, cx)))
+                                                            .child(m.label())
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .line_height(px(14.5))
+                                            .text_color(theme::muted())
+                                            .child(match self.ai_mode {
+                                                AiEnhanceMode::Auto => "Aktif otomatis hanya untuk gambar kecil/pecah.",
+                                                AiEnhanceMode::Off => "Lewati AI untuk gambar yang sudah tajam.",
+                                                AiEnhanceMode::Denoise => "Real-ESRGAN wdn-x4v3: bersihkan noise & artefak JPEG.",
+                                                AiEnhanceMode::SharpenArt => "Real-ESRGAN anime_6B: rapikan tepi logo/ilustrasi kecil.",
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt(px(2.))
+                                            .flex()
+                                            .items_start()
+                                            .justify_between()
+                                            .gap(px(12.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(theme::ink())
+                                                            .child("Hapus latar AI (u2netp)"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.))
+                                                            .line_height(px(14.))
+                                                            .text_color(theme::muted())
+                                                            .child("Pisahkan objek utama dari latar foto kompleks."),
+                                                    ),
+                                            )
+                                            .child(
+                                                Switch::new("ai-bg-toggle")
+                                                    .checked(self.ai_remove_bg)
+                                                    .accessibility_label("Hapus latar AI")
+                                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                                        this.toggle_ai_remove_bg(*checked, cx)
+                                                    })),
+                                            ),
+                                    ),
+                            ),
                     )
                     // Privacy note
                     .child(
@@ -2668,6 +2839,90 @@ fn prepare_pixels(
             .into_rgba8()
     };
     Ok((resized.into_raw(), tw, th))
+}
+
+#[cfg(feature = "enhance")]
+fn count_ai_models() -> usize {
+    enhance::Enhancer::default()
+        .statuses()
+        .into_iter()
+        .filter(|s| s.available)
+        .count()
+}
+
+#[cfg(not(feature = "enhance"))]
+fn count_ai_models() -> usize {
+    0
+}
+
+#[cfg(feature = "enhance")]
+fn apply_ai_enhance(
+    mut rgba: Vec<u8>,
+    mut w: u32,
+    mut h: u32,
+    mode: AiEnhanceMode,
+    remove_bg: bool,
+    _detail: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    use enhance::{Enhancer, ModelKind, recommend_model};
+
+    let enhancer = Enhancer::default();
+    let is_auto = mode == AiEnhanceMode::Auto;
+    let kind = match mode {
+        AiEnhanceMode::Auto => recommend_model(&rgba, w, h),
+        AiEnhanceMode::Off => None,
+        AiEnhanceMode::Denoise => Some(ModelKind::Denoise),
+        AiEnhanceMode::SharpenArt => Some(ModelKind::SharpenArt),
+    };
+    if let Some(k) = kind {
+        // In Auto mode, silently fall back to pure Rust tracer when model file isn't installed.
+        if is_auto && !enhancer.model_path(k).is_file() {
+            // fall through to optional remove_bg
+        } else {
+            // Keep 4x SR input bounded so DirectML stays responsive (<=2048px output).
+            const MAX_SR_SIDE: u32 = 512;
+            if w.max(h) > MAX_SR_SIDE {
+                let scale = MAX_SR_SIDE as f64 / w.max(h) as f64;
+                let nw = (w as f64 * scale).round().max(1.0) as u32;
+                let nh = (h as f64 * scale).round().max(1.0) as u32;
+                let buf = image::RgbaImage::from_raw(w, h, rgba)
+                    .ok_or_else(|| "Data piksel tidak valid.".to_string())?;
+                rgba = image::imageops::resize(&buf, nw, nh, FilterType::CatmullRom).into_raw();
+                w = nw;
+                h = nh;
+            }
+            let res = enhancer
+                .enhance_rgba(&rgba, w, h, k)
+                .map_err(|e| e.to_string())?;
+            rgba = res.rgba;
+            w = res.width;
+            h = res.height;
+        }
+    }
+    if remove_bg {
+        let res = enhancer
+            .remove_background_rgba(&rgba, w, h)
+            .map_err(|e| e.to_string())?;
+        rgba = res.rgba;
+        w = res.width;
+        h = res.height;
+    }
+    Ok((rgba, w, h))
+}
+
+#[cfg(not(feature = "enhance"))]
+fn apply_ai_enhance(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    mode: AiEnhanceMode,
+    remove_bg: bool,
+    _detail: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if mode == AiEnhanceMode::Auto && !remove_bg {
+        return Ok((rgba, w, h));
+    }
+    Err("Fitur AI belum diaktifkan pada build ini.".into())
 }
 
 fn format_bytes(bytes: usize) -> String {

@@ -89,7 +89,7 @@ impl Enhancer {
         }
         #[cfg(feature = "onnx")]
         {
-            return run_onnx_sr(rgba, width, height, kind, &model_path);
+            return run_onnx_sr(rgba, width, height, kind, &model_path, &self.models_dir);
         }
         #[cfg(not(feature = "onnx"))]
         {
@@ -113,7 +113,7 @@ impl Enhancer {
         }
         #[cfg(feature = "onnx")]
         {
-            return run_onnx_u2netp(rgba, width, height, &model_path);
+            return run_onnx_u2netp(rgba, width, height, &model_path, &self.models_dir);
         }
         #[cfg(not(feature = "onnx"))]
         {
@@ -149,13 +149,51 @@ pub fn join_rgba(rgb: &[u8], alpha: Option<&[u8]>) -> Vec<u8> {
 }
 
 #[cfg(feature = "onnx")]
-fn ort_env() -> Result<&'static ort::environment::Environment, EnhanceError> {
+fn find_ort_dylib(models_dir: &std::path::Path) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from) {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let dll = if cfg!(windows) {
+        "onnxruntime.dll"
+    } else if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else {
+        "libonnxruntime.so"
+    };
+    let in_models = models_dir.join(dll);
+    if in_models.is_file() {
+        return Some(in_models);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let beside = parent.join(dll);
+            if beside.is_file() {
+                return Some(beside);
+            }
+            let nested = parent.join("models").join(dll);
+            if nested.is_file() {
+                return Some(nested);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "onnx")]
+fn ort_env(models_dir: &std::path::Path) -> Result<&'static ort::environment::Environment, EnhanceError> {
     use std::sync::OnceLock;
     static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
     if let Some(env) = ENV.get() {
         return Ok(env);
     }
-    let env = ort::init()
+    let builder = if let Some(dll) = find_ort_dylib(models_dir) {
+        ort::init_from(dll).map_err(|e| EnhanceError::Inference(e.to_string()))?
+    } else {
+        ort::init()
+    };
+    let env = builder
         .build()
         .map_err(|e| EnhanceError::Inference(e.to_string()))?;
     let _ = ENV.set(env);
@@ -163,12 +201,15 @@ fn ort_env() -> Result<&'static ort::environment::Environment, EnhanceError> {
 }
 
 #[cfg(feature = "onnx")]
-fn build_session(model_path: &std::path::Path) -> Result<(ort::session::Session, &'static str), EnhanceError> {
+fn build_session(
+    model_path: &std::path::Path,
+    models_dir: &std::path::Path,
+) -> Result<(ort::session::Session, &'static str), EnhanceError> {
     use ort::{ep, session::Session};
 
-    let env = ort_env()?;
+    let env = ort_env(models_dir)?;
     if let Ok(builder) = Session::builder(env) {
-        if let Ok(mut dml) = builder.with_execution_providers([ep::DirectML::default().build()]) {
+        if let Ok(mut dml) = builder.with_execution_providers([ep::DirectML::default().build().error_on_failure()]) {
             if let Ok(session) = dml.commit_from_file(model_path) {
                 return Ok((session, "onnx-directml"));
             }
@@ -188,10 +229,11 @@ fn run_onnx_sr(
     height: u32,
     kind: ModelKind,
     model_path: &std::path::Path,
+    models_dir: &std::path::Path,
 ) -> Result<EnhancedImage, EnhanceError> {
     use ort::value::Tensor;
 
-    let (mut session, backend) = build_session(model_path)?;
+    let (mut session, backend) = build_session(model_path, models_dir)?;
     let (rgb, alpha) = split_rgba(rgba);
     let scale = kind.scale();
     let cfg = TileConfig {
@@ -258,11 +300,12 @@ fn run_onnx_u2netp(
     width: u32,
     height: u32,
     model_path: &std::path::Path,
+    models_dir: &std::path::Path,
 ) -> Result<EnhancedImage, EnhanceError> {
     use ort::value::Tensor;
 
     const SIZE: usize = 320;
-    let (mut session, backend) = build_session(model_path)?;
+    let (mut session, backend) = build_session(model_path, models_dir)?;
     let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())
         .ok_or_else(|| EnhanceError::Inference("Data RGBA tidak valid.".into()))?;
     let small = image::imageops::resize(
@@ -318,6 +361,102 @@ fn run_onnx_u2netp(
     })
 }
 
+/// Fast local heuristic (<1ms) to decide whether AI super-resolution will help.
+/// Returns `Some(ModelKind::SharpenArt)` for low-res/blocky flat art or logos,
+/// `Some(ModelKind::Denoise)` for low-res/blocky photos, or `None` for crisp large images.
+///
+/// ponytail: uses resolution + 8x8 JPEG blockiness ratio only; upgrade to Laplacian
+/// blur variance if soft out-of-focus large PNGs need auto-enhancement too.
+pub fn recommend_model(rgba: &[u8], width: u32, height: u32) -> Option<ModelKind> {
+    let (w, h) = (width as usize, height as usize);
+    if w < 16 || h < 16 || rgba.len() != w * h * 4 {
+        return None;
+    }
+    let low_res = w.max(h) <= 420 || w.min(h) <= 300;
+    let blocky = !low_res && jpeg_blockiness(rgba, w, h);
+    if !low_res && !blocky {
+        return None;
+    }
+    Some(if looks_flat_or_mono(rgba, w, h) {
+        ModelKind::SharpenArt
+    } else {
+        ModelKind::Denoise
+    })
+}
+
+fn luma_at(rgba: &[u8], w: usize, x: usize, y: usize) -> f32 {
+    let i = (y * w + x) * 4;
+    0.299 * rgba[i] as f32 + 0.587 * rgba[i + 1] as f32 + 0.114 * rgba[i + 2] as f32
+}
+
+fn jpeg_blockiness(rgba: &[u8], w: usize, h: usize) -> bool {
+    // Keep stride a power of two starting at `step` so `x % 8 == 0` / `y % 8 == 0` are sampled.
+    let step = if w.max(h) > 1024 { 2usize } else { 1usize };
+    let (mut b_sum, mut b_cnt) = (0.0f64, 0u64);
+    let (mut i_sum, mut i_cnt) = (0.0f64, 0u64);
+    for y in (step..h).step_by(step) {
+        let on_y = y % 8 == 0;
+        for x in (step..w).step_by(step) {
+            let on_x = x % 8 == 0;
+            let c = luma_at(rgba, w, x, y);
+            let dh = (c - luma_at(rgba, w, x - 1, y)).abs() as f64;
+            if on_x {
+                b_sum += dh;
+                b_cnt += 1;
+            } else {
+                i_sum += dh;
+                i_cnt += 1;
+            }
+            let dv = (c - luma_at(rgba, w, x, y - 1)).abs() as f64;
+            if on_y {
+                b_sum += dv;
+                b_cnt += 1;
+            } else {
+                i_sum += dv;
+                i_cnt += 1;
+            }
+        }
+    }
+    if b_cnt == 0 || i_cnt == 0 {
+        return false;
+    }
+    let b_avg = b_sum / b_cnt as f64;
+    let i_avg = i_sum / i_cnt as f64;
+    b_avg > 2.5 && b_avg > i_avg * 1.35
+}
+
+fn looks_flat_or_mono(rgba: &[u8], w: usize, h: usize) -> bool {
+    let total = w * h;
+    let stride = (total / 4096).max(1);
+    let mut buckets = std::collections::HashMap::<u16, u32>::new();
+    let (mut sampled, mut low_sat) = (0u32, 0u32);
+    for idx in (0..total).step_by(stride) {
+        let i = idx * 4;
+        if rgba[i + 3] < 32 {
+            continue;
+        }
+        let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+        let maxc = r.max(g).max(b);
+        let minc = r.min(g).min(b);
+        if maxc - minc <= 24 {
+            low_sat += 1;
+        }
+        let key = (((r >> 4) as u16) << 8) | (((g >> 4) as u16) << 4) | ((b >> 4) as u16);
+        *buckets.entry(key).or_insert(0) += 1;
+        sampled += 1;
+    }
+    if sampled == 0 {
+        return true;
+    }
+    if low_sat * 100 >= sampled * 80 {
+        return true;
+    }
+    let mut counts: Vec<u32> = buckets.into_values().collect();
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    let top_sum: u32 = counts.into_iter().take(24).sum();
+    top_sum * 100 >= sampled * 85
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +477,35 @@ mod tests {
         let rgba = vec![10, 20, 30, 255, 40, 50, 60, 128];
         let (rgb, a) = split_rgba(&rgba);
         assert_eq!(join_rgba(&rgb, Some(&a)), rgba);
+    }
+
+    #[test]
+    fn recommend_model_detects_low_res_and_blocky() {
+        // Small opaque B&W image -> SharpenArt (anime_6B)
+        let mut small = vec![0u8; 184 * 184 * 4];
+        for px in small.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        assert_eq!(recommend_model(&small, 184, 184), Some(ModelKind::SharpenArt));
+
+        // Large clean image -> None (skip AI)
+        let large_clean = vec![240u8; 736 * 735 * 4];
+        assert_eq!(recommend_model(&large_clean, 736, 735), None);
+
+        // Large colorful 8x8 blocky image -> Denoise (wdn-x4v3)
+        let (w, h) = (512usize, 512usize);
+        let mut blocky = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let bx = x / 8;
+                let by = y / 8;
+                let i = (y * w + x) * 4;
+                blocky[i] = ((bx * 53 + by * 97) % 256) as u8;
+                blocky[i + 1] = ((bx * 127 + by * 31) % 256) as u8;
+                blocky[i + 2] = ((bx * 19 + by * 163) % 256) as u8;
+                blocky[i + 3] = 255;
+            }
+        }
+        assert_eq!(recommend_model(&blocky, w as u32, h as u32), Some(ModelKind::Denoise));
     }
 }

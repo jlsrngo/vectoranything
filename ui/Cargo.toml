@@ -14,12 +14,14 @@ name = "vectoranything"
 path = "src/main.rs"
 
 [features]
-default = ["engine"]
+default = ["engine", "enhance"]
 engine = ["dep:tracer"]
+enhance = ["dep:enhance", "enhance/onnx"]
 no-engine = []
 
 [dependencies]
 tracer = { path = "../core/tracer", optional = true }
+enhance = { path = "../core/enhance", optional = true }
 gpui-kit = { version = "1.1", default-features = false, features = ["gpui-pre", "component", "assets"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 serde = { version = "1.0", features = ["derive"] }
