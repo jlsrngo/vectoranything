@@ -3,14 +3,15 @@ name = "enhance"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Optional AI-assisted preprocessing (Real-ESRGAN / u2netp ONNX) before tracing"
+description = "Optional AI-assisted preprocessing (SPAN 2x / Logolabs restorer / BiRefNet / custom ONNX) before tracing"
 
 [features]
 default = []
-# Enable real ONNX Runtime inference (DirectML on Windows with CPU fallback).
-onnx = ["dep:ort", "dep:image"]
+# Enable real ONNX Runtime inference (DirectML on Windows with CPU fallback) + FP16 tensors.
+onnx = ["dep:ort", "dep:image", "dep:half"]
 
 [dependencies]
+half = { version = "2", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "webp"] }
 sha2 = "0.11"
-ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["load-dynamic", "ndarray", "directml"] }
+ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["load-dynamic", "ndarray", "half", "directml"] }
