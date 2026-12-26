@@ -7,8 +7,9 @@ mod svg;
 
 use trace::{Method, Mode, Palette, Raster, TraceError, TraceParams, trace_within};
 
-/// Cap anchor points so huge noisy photos fail cleanly instead of freezing the UI.
-const MAX_ANCHORS: usize = 250_000;
+/// Cap anchor points so huge noisy photos fail cleanly instead of freezing the UI,
+/// while leaving ample headroom for 2× AI-upscaled detailed illustrations.
+const MAX_ANCHORS: usize = 500_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiMode {
@@ -215,7 +216,7 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
         let n = (8.0 - (detail - 10.0) * 0.08).round().clamp(1.0, 10.0) as u32;
         (p, c, n)
     } else {
-        let p = (34.0 + detail * 0.44 - smoothing * 0.14).clamp(15.0, 86.0);
+        let p = (34.0 + detail * 0.50 - smoothing * 0.14).clamp(15.0, 92.0);
         let c = (88.0 - smoothing * 0.52).clamp(25.0, 92.0);
         let n = (22.0 - (detail - 10.0) * 0.20).round().clamp(2.0, 26.0) as u32;
         (p, c, n)
@@ -233,10 +234,10 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
     // both outer white AND inner white cutouts (letters, stars) as true transparent holes.
     let drop_white = s.remove_bg && (s.mode == UiMode::Bw || try_logo_mode);
     let use_strokes = s.centerline && s.mode == UiMode::Bw;
-    let palette = if s.mode == UiMode::Color && s.colors >= 32 {
+    // Respect exact color slider with Palette::Limited up to 48 colors (keeps settled_wide AA
+    // unmixing active up to 32 colors instead of exploding to 130+ noisy colors).
+    let palette = if s.mode == UiMode::Color && s.colors >= 49 {
         Palette::FullTone
-    } else if s.mode == UiMode::Color && s.colors >= 16 {
-        Palette::Automatic
     } else {
         Palette::Limited
     };
@@ -343,7 +344,12 @@ pub fn trace_rgba(
         && (!eff.remove_bg || near_white_border);
 
     let bg_removed_by_logo = eff.remove_bg && try_logo && near_white_border;
-    if eff.remove_bg && eff.mode != UiMode::Bw && !bg_removed_by_logo {
+    // On white-border color artwork (illustrations/stickers), let `core/trace` drop only the
+    // outer white background via `ignore_white + ignore_background` so AA edges stay intact
+    // and interior white fills (gloves, eyes, badges) remain solid white.
+    let bg_removed_by_trace =
+        eff.remove_bg && eff.mode == UiMode::Color && !try_logo && near_white_border;
+    if eff.remove_bg && eff.mode != UiMode::Bw && !bg_removed_by_logo && !bg_removed_by_trace {
         if bg::remove_edge_background(&mut data, width, height, eff.tol) {
             transparent = true;
         }
@@ -354,29 +360,27 @@ pub fn trace_rgba(
     }
 
     let raster = Raster::new(width, height, data).map_err(format_trace_error)?;
-    let params = to_trace_params(eff, try_logo);
+    let mut params = to_trace_params(eff, try_logo);
+    if bg_removed_by_trace {
+        params.ignore_white = true;
+        params.ignore_background = true;
+    }
     let result = match trace_within(&raster, &params, MAX_ANCHORS) {
         Ok(res) => {
-            if bg_removed_by_logo {
+            if bg_removed_by_logo || bg_removed_by_trace {
                 transparent = true;
             }
             res
         }
         Err(TraceError::NotFlat { .. }) if try_logo => {
-            // Fall back to Color mode (applying edge flood-fill if the caller asked to drop bg).
-            let mut fallback_data = raster.rgba;
+            // Fall back to Color mode with outer white background removal if near-white border.
+            let mut fallback = to_trace_params(eff, false);
             if bg_removed_by_logo {
-                if bg::remove_edge_background(&mut fallback_data, width, height, eff.tol) {
-                    transparent = true;
-                }
-                let (still_opaque, _) = bg::alpha_summary(&fallback_data);
-                if !still_opaque {
-                    return Err("Semua piksel terhapus sebagai latar. Turunkan nilai toleransi latar.".to_string());
-                }
+                fallback.ignore_white = true;
+                fallback.ignore_background = true;
+                transparent = true;
             }
-            let fallback_raster = Raster::new(width, height, fallback_data).map_err(format_trace_error)?;
-            let fallback = to_trace_params(eff, false);
-            trace_within(&fallback_raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
+            trace_within(&raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
         }
         Err(err) => return Err(format_trace_error(err)),
     };
