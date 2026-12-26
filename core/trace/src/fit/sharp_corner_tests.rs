@@ -1,5 +1,5 @@
 //! Black and White keeps a sharp corner of a gentle turn and a round end round.
-use craft_geom::{Anchor, Point};
+use geom::{Anchor, Point};
 
 use crate::{Raster, preset, trace};
 
