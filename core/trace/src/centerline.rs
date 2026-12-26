@@ -34,7 +34,7 @@ mod profile;
 mod source;
 mod thin;
 
-use craft_geom::{PathData, Point};
+use geom::{PathData, Point};
 
 use crate::Raster;
 use crate::fit;
@@ -127,7 +127,7 @@ impl CenterlineBranch {
         self.faced = [left_faced, false];
         self.sides.clear();
         let right = Self {
-            path: PathData::single(craft_geom::SubPath::new(tail, false)),
+            path: PathData::single(geom::SubPath::new(tail, false)),
             width: self.width,
             widths: right_widths,
             sides: vec![],
@@ -144,7 +144,7 @@ impl CenterlineBranch {
 /// Lengthen an open subpath past its first (or `last`) anchor along its end segment, or shorten
 /// it when `by` is negative. The end segment of a recovered end is a straight line. Shortening
 /// stops where the path leaves that line, which keeps the end's direction and every corner.
-fn move_end(sub: &mut craft_geom::SubPath, last: bool, by: f64) {
+fn move_end(sub: &mut geom::SubPath, last: bool, by: f64) {
     use kurbo::{ParamCurve, ParamCurveArclen};
 
     let n = sub.anchors.len();
@@ -158,7 +158,7 @@ fn move_end(sub: &mut craft_geom::SubPath, last: bool, by: f64) {
     }
     let outward = (tip - from) / length;
     if by >= 0.0 {
-        sub.anchors[if last { n - 1 } else { 0 }] = craft_geom::Anchor::corner(tip + outward * by);
+        sub.anchors[if last { n - 1 } else { 0 }] = geom::Anchor::corner(tip + outward * by);
         return;
     }
     // Curve fitting may leave the axis of a straight run by about a pixel.
@@ -189,15 +189,15 @@ fn move_end(sub: &mut craft_geom::SubPath, last: bool, by: f64) {
         if line {
             let t = excess / length;
             let p = if last { curve.p3.lerp(curve.p0, t) } else { curve.p0.lerp(curve.p3, t) };
-            sub.anchors[end] = craft_geom::Anchor::corner(p);
+            sub.anchors[end] = geom::Anchor::corner(p);
         } else if last {
             let cut = curve.subsegment(0.0..curve.inv_arclen(length - excess, 1e-4));
             sub.anchors[next].h_out = cut.p1;
-            sub.anchors[end] = craft_geom::Anchor { h_in: cut.p2, ..craft_geom::Anchor::corner(cut.p3) };
+            sub.anchors[end] = geom::Anchor { h_in: cut.p2, ..geom::Anchor::corner(cut.p3) };
         } else {
             let cut = curve.subsegment(curve.inv_arclen(excess, 1e-4)..1.0);
             sub.anchors[next].h_in = cut.p2;
-            sub.anchors[end] = craft_geom::Anchor { h_out: cut.p1, ..craft_geom::Anchor::corner(cut.p0) };
+            sub.anchors[end] = geom::Anchor { h_out: cut.p1, ..geom::Anchor::corner(cut.p0) };
         }
         return;
     }
