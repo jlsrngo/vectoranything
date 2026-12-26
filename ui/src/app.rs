@@ -112,8 +112,11 @@ pub struct VectorAnythingApp {
     zoom: f32,
     result: Option<TraceResultState>,
     tracing: bool,
+    tracing_ai: bool,
     trace_error: Option<String>,
     trace_seq: u64,
+    source_seq: u64,
+    ai_cache: Option<(u64, AiEnhanceMode, bool, Vec<u8>, u32, u32)>,
     copied_svg: bool,
     copy_seq: u64,
     sample_previews: Vec<(SampleKind, Arc<RenderImage>)>,
@@ -224,8 +227,11 @@ impl VectorAnythingApp {
             zoom: 1.0,
             result: None,
             tracing: false,
+            tracing_ai: false,
             trace_error: None,
             trace_seq: 0,
+            source_seq: 0,
+            ai_cache: None,
             copied_svg: false,
             copy_seq: 0,
             sample_previews,
@@ -512,10 +518,13 @@ impl VectorAnythingApp {
     }
 
     fn activate_source(&mut self, src: LoadedSource, cx: &mut Context<Self>) {
+        self.source_seq += 1;
+        self.ai_cache = None;
         self.source = Some(src);
         self.result = None;
         self.trace_error = None;
         self.tracing = false;
+        self.tracing_ai = false;
         self.view = ViewMode::Vector;
         self.compare_pos = 0.5;
         self.compare_dragging = false;
@@ -527,10 +536,13 @@ impl VectorAnythingApp {
 
     fn remove_source(&mut self, cx: &mut Context<Self>) {
         self.trace_seq += 1;
+        self.source_seq += 1;
+        self.ai_cache = None;
         self.source = None;
         self.result = None;
         self.trace_error = None;
         self.tracing = false;
+        self.tracing_ai = false;
         self.copied_svg = false;
         cx.notify();
     }
@@ -596,11 +608,21 @@ impl VectorAnythingApp {
         };
         self.trace_seq += 1;
         let seq = self.trace_seq;
+        let source_seq = self.source_seq;
         self.tracing = true;
         self.trace_error = None;
         let settings = self.settings;
         let ai_mode = self.ai_mode;
         let ai_remove_bg = self.ai_remove_bg;
+        let cached_ai = if ai_mode != AiEnhanceMode::Off || ai_remove_bg {
+            self.ai_cache
+                .as_ref()
+                .filter(|(s, m, rb, _, _, _)| *s == source_seq && *m == ai_mode && *rb == ai_remove_bg)
+                .map(|(_, _, _, r, w, h)| (r.clone(), *w, *h))
+        } else {
+            None
+        };
+        self.tracing_ai = cached_ai.is_none() && (ai_mode != AiEnhanceMode::Off || ai_remove_bg);
         let tracer = self.tracer.clone();
         let export_base = src.export_base.clone();
         let raw_bytes = src.raw_bytes.clone();
@@ -621,21 +643,34 @@ impl VectorAnythingApp {
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
-                    let (mut rgba, mut w, mut h) =
-                        prepare_pixels(&raw_bytes, src_w, src_h, src_fmt, svg_rgba, settings.detail)?;
-                    if ai_mode != AiEnhanceMode::Off || ai_remove_bg {
-                        let (er, ew, eh) = apply_ai_enhance(rgba, w, h, ai_mode, ai_remove_bg, settings.detail)?;
-                        rgba = er;
-                        w = ew;
-                        h = eh;
-                    }
+                    let (rgba, w, h, new_cache) = if let Some((r, cw, ch)) = cached_ai {
+                        (r, cw, ch, None)
+                    } else {
+                        let (mut rgba, mut w, mut h) =
+                            prepare_pixels(&raw_bytes, src_w, src_h, src_fmt, svg_rgba, settings.detail)?;
+                        let cache = if ai_mode != AiEnhanceMode::Off || ai_remove_bg {
+                            let (er, ew, eh) = apply_ai_enhance(rgba, w, h, ai_mode, ai_remove_bg, settings.detail)?;
+                            rgba = er;
+                            w = ew;
+                            h = eh;
+                            Some((rgba.clone(), w, h))
+                        } else {
+                            None
+                        };
+                        (rgba, w, h, cache)
+                    };
                     let output = tracer.trace(&rgba, w, h, settings)?;
                     let rendered =
                         Image::from_bytes(ImageFormat::Svg, output.svg.as_bytes().to_vec())
                             .to_image_data(renderer)
                             .map_err(|_| "Hasil SVG tidak bisa dirender.".to_string())?;
                     let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
-                    Ok::<(TraceOutput, Arc<RenderImage>, u64), String>((output, rendered, elapsed_ms))
+                    Ok::<(TraceOutput, Arc<RenderImage>, u64, Option<(Vec<u8>, u32, u32)>), String>((
+                        output,
+                        rendered,
+                        elapsed_ms,
+                        new_cache,
+                    ))
                 })
                 .await;
 
@@ -644,8 +679,12 @@ impl VectorAnythingApp {
                     return;
                 }
                 app.tracing = false;
+                app.tracing_ai = false;
                 match bg_result {
-                    Ok((output, image, elapsed_ms)) => {
+                    Ok((output, image, elapsed_ms, new_cache)) => {
+                        if let Some((r, cw, ch)) = new_cache {
+                            app.ai_cache = Some((source_seq, ai_mode, ai_remove_bg, r, cw, ch));
+                        }
                         app.trace_error = None;
                         app.result = Some(TraceResultState {
                             output,
@@ -2240,7 +2279,11 @@ impl VectorAnythingApp {
                                         .text_size(px(11.))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(theme::paper())
-                                        .child("Menjiplak bentuk…"),
+                                        .child(if self.tracing_ai {
+                                            "Memproses AI…"
+                                        } else {
+                                            "Menjiplak bentuk…"
+                                        }),
                                 ),
                         ),
                 )
@@ -2263,7 +2306,11 @@ impl VectorAnythingApp {
                                 .text_size(px(24.))
                                 .italic()
                                 .text_color(theme::paper())
-                                .child("Menjiplak bentuk…"),
+                                .child(if self.tracing_ai {
+                                    "Memproses AI…"
+                                } else {
+                                    "Menjiplak bentuk…"
+                                }),
                         )
                         .child(
                             div()
@@ -2879,10 +2926,13 @@ fn apply_ai_enhance(
         if is_auto && !enhancer.model_path(k).is_file() {
             // fall through to optional remove_bg
         } else {
-            // Keep 4x SR input bounded so DirectML stays responsive (<=2048px output).
-            const MAX_SR_SIDE: u32 = 512;
-            if w.max(h) > MAX_SR_SIDE {
-                let scale = MAX_SR_SIDE as f64 / w.max(h) as f64;
+            // Single-tile caps keep CPU/iGPU inference responsive (1.3s Denoise, ~3.5s SharpenArt).
+            let max_sr_side: u32 = match k {
+                ModelKind::SharpenArt => 192,
+                _ => 256,
+            };
+            if w.max(h) > max_sr_side {
+                let scale = max_sr_side as f64 / w.max(h) as f64;
                 let nw = (w as f64 * scale).round().max(1.0) as u32;
                 let nh = (h as f64 * scale).round().max(1.0) as u32;
                 let buf = image::RgbaImage::from_raw(w, h, rgba)

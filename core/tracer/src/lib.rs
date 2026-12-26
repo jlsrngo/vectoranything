@@ -97,7 +97,7 @@ impl Preset {
                 colors: 2,
                 detail: 82,
                 smoothing: 22,
-                threshold: 58,
+                threshold: 55,
                 remove_bg: true,
                 tol: 40,
             },
@@ -193,12 +193,19 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
     let detail = s.detail as f64;
     let smoothing = s.smoothing as f64;
 
-    // Tune toward trace engine's smooth Bezier sweet spot: avoid excessive path fidelity
-    // that traces pixel staircases into jagged segments.
-    let paths = (32.0 + detail * 0.42 - smoothing * 0.14).clamp(15.0, 82.0);
-    // Higher smoothing -> softer tangents & fewer forced sharp corners.
-    let corners = (88.0 - smoothing * 0.52).clamp(25.0, 92.0);
-    let noise = (24.0 - (detail - 10.0) * 0.22).round().clamp(3.0, 28.0) as u32;
+    // B&W line art needs tighter path fidelity, lower noise cutoff, and sharper corners
+    // so fine details (pine needles, holly tips, tiny floral cutouts) don't merge or vanish.
+    let (paths, corners, noise) = if s.mode == UiMode::Bw {
+        let p = (56.0 + detail * 0.34 - smoothing * 0.14).clamp(35.0, 92.0);
+        let c = (92.0 - smoothing * 0.45).clamp(35.0, 96.0);
+        let n = (8.0 - (detail - 10.0) * 0.08).round().clamp(1.0, 10.0) as u32;
+        (p, c, n)
+    } else {
+        let p = (32.0 + detail * 0.42 - smoothing * 0.14).clamp(15.0, 82.0);
+        let c = (88.0 - smoothing * 0.52).clamp(25.0, 92.0);
+        let n = (24.0 - (detail - 10.0) * 0.22).round().clamp(3.0, 28.0) as u32;
+        (p, c, n)
+    };
     let threshold = ((s.threshold as f64 / 100.0) * 255.0).round().clamp(1.0, 254.0) as u8;
 
     let mode = match s.mode {
@@ -266,14 +273,39 @@ pub fn trace_rgba(
         return Err("Gambar seluruhnya transparan sehingga tidak ada bentuk yang bisa dijiplak.".to_string());
     }
 
+    // Pure B&W artwork (line art / silhouettes with anti-aliased gray edges) traced in
+    // Color mode creates dozens of ugly gray blotches. Auto-switch to clean B&W so output
+    // stays crisp, minimal, and hand-traced (while keeping grayscale photos untouched).
+    let near_white_border = bg::border_is_near_white(&data, width, height);
+    let is_pure_bw = bg::looks_pure_bw(&data, width, height);
+    let auto_bw = s.mode == UiMode::Color && is_pure_bw;
+    let eff = if auto_bw {
+        TraceSettings {
+            mode: UiMode::Bw,
+            // Color presets hide the B&W threshold slider (default 55), which swallows
+            // thin anti-aliased white gaps between needles/petals into black.
+            threshold: s.threshold.min(48),
+            remove_bg: s.remove_bg && near_white_border,
+            ..s
+        }
+    } else if s.mode == UiMode::Bw && is_pure_bw && s.threshold == 55 {
+        // Default Line art threshold (55%) also merges 1-2px AA gaps in pure B&W art;
+        // lower to 48% only at the untouched default so manual slider drags stay exact.
+        TraceSettings {
+            threshold: 48,
+            ..s
+        }
+    } else {
+        s
+    };
+
     // Try crisp Flat Logo pipeline first on low-color art BEFORE edge flood-fill,
     // so anti-aliased edge pixels remain intact for sub-pixel curve fitting.
-    let near_white_border = bg::border_is_near_white(&data, width, height);
-    let try_logo = s.mode == UiMode::Color && s.colors <= 8 && (!s.remove_bg || near_white_border);
+    let try_logo = eff.mode == UiMode::Color && eff.colors <= 8 && (!eff.remove_bg || near_white_border);
 
-    let bg_removed_by_logo = s.remove_bg && try_logo && near_white_border;
-    if s.remove_bg && s.mode != UiMode::Bw && !bg_removed_by_logo {
-        if bg::remove_edge_background(&mut data, width, height, s.tol) {
+    let bg_removed_by_logo = eff.remove_bg && try_logo && near_white_border;
+    if eff.remove_bg && eff.mode != UiMode::Bw && !bg_removed_by_logo {
+        if bg::remove_edge_background(&mut data, width, height, eff.tol) {
             transparent = true;
         }
         let (still_opaque, _) = bg::alpha_summary(&data);
@@ -283,7 +315,7 @@ pub fn trace_rgba(
     }
 
     let raster = Raster::new(width, height, data).map_err(format_trace_error)?;
-    let params = to_trace_params(s, try_logo);
+    let params = to_trace_params(eff, try_logo);
     let result = match trace_within(&raster, &params, MAX_ANCHORS) {
         Ok(res) => {
             if bg_removed_by_logo {
@@ -295,7 +327,7 @@ pub fn trace_rgba(
             // Fall back to Color mode (applying edge flood-fill if the caller asked to drop bg).
             let mut fallback_data = raster.rgba;
             if bg_removed_by_logo {
-                if bg::remove_edge_background(&mut fallback_data, width, height, s.tol) {
+                if bg::remove_edge_background(&mut fallback_data, width, height, eff.tol) {
                     transparent = true;
                 }
                 let (still_opaque, _) = bg::alpha_summary(&fallback_data);
@@ -304,7 +336,7 @@ pub fn trace_rgba(
                 }
             }
             let fallback_raster = Raster::new(width, height, fallback_data).map_err(format_trace_error)?;
-            let fallback = to_trace_params(s, false);
+            let fallback = to_trace_params(eff, false);
             trace_within(&fallback_raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
         }
         Err(err) => return Err(format_trace_error(err)),
@@ -314,7 +346,7 @@ pub fn trace_rgba(
         return Err("Tidak ada bentuk yang bisa dijiplak. Coba naikkan detail atau ubah ambang.".to_string());
     }
 
-    Ok(svg::serialize(&result, width, height, transparent || (s.mode == UiMode::Bw && s.remove_bg)))
+    Ok(svg::serialize(&result, width, height, transparent || (eff.mode == UiMode::Bw && eff.remove_bg)))
 }
 
 fn format_trace_error(err: TraceError) -> String {
@@ -439,6 +471,89 @@ mod tests {
             assert_eq!(out.colors, 1, "{preset:?} should have 1 color, got {}", out.colors);
             assert!(out.transparent, "{preset:?} should mark output transparent");
             assert!(!out.svg.contains("#ffffff"), "{preset:?} must not emit opaque white cutout");
+        }
+    }
+
+    #[test]
+    fn color_preset_auto_cleans_pure_bw_with_aa_grays() {
+        // Pure B&W circle with a thick anti-aliased gray halo (simulates JPEG/AA edges).
+        let (w, h) = (128u32, 128u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        let (cx, cy) = (64.0f32, 64.0f32);
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                let v = if d < 36.0 {
+                    0u8
+                } else if d < 38.0 {
+                    ((d - 36.0) / 2.0 * 255.0).round() as u8
+                } else {
+                    255u8
+                };
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = v;
+                rgba[i + 1] = v;
+                rgba[i + 2] = v;
+                rgba[i + 3] = 255;
+            }
+        }
+        let out = trace_rgba(&rgba, w, h, Preset::Ilustrasi.settings()).unwrap();
+        assert!(out.colors <= 2, "expected clean B&W without gray blotches, got {} colors: {:?}", out.colors, out.palette);
+        for swatch in &out.palette {
+            assert!(
+                swatch.hex == "#000000" || swatch.hex == "#ffffff",
+                "unexpected gray color in B&W output: {}",
+                swatch.hex
+            );
+        }
+
+        // Continuous-tone grayscale ramp must NOT be treated as pure B&W.
+        let mut ramp = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x * 255) / (w - 1)) as u8;
+                let i = ((y * w + x) * 4) as usize;
+                ramp[i] = v;
+                ramp[i + 1] = v;
+                ramp[i + 2] = v;
+                ramp[i + 3] = 255;
+            }
+        }
+        assert!(!bg::looks_pure_bw(&ramp, w, h));
+    }
+
+    #[test]
+    fn bw_preserves_thin_aa_white_gaps() {
+        // 5 vertical black bars separated by 2px light-gray AA white gaps (simulates pine needles).
+        let (w, h) = (96u32, 64u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 12..52 {
+            for b in 0..5u32 {
+                let x0 = 20 + b * 6;
+                for x in x0..x0 + 4 {
+                    let i = ((y * w + x) * 4) as usize;
+                    rgba[i] = 0;
+                    rgba[i + 1] = 0;
+                    rgba[i + 2] = 0;
+                }
+                // Narrow AA gray gap (luma 135) between bars: must stay white/open, not merge to black.
+                if b < 4 {
+                    for x in x0 + 4..x0 + 6 {
+                        let i = ((y * w + x) * 4) as usize;
+                        rgba[i] = 135;
+                        rgba[i + 1] = 135;
+                        rgba[i + 2] = 135;
+                    }
+                }
+            }
+        }
+        for preset in [Preset::Ilustrasi, Preset::Lineart] {
+            let out = trace_rgba(&rgba, w, h, preset.settings()).unwrap();
+            assert!(
+                out.shapes >= 5,
+                "{preset:?} merged thin bars together: got {} shapes",
+                out.shapes
+            );
         }
     }
 

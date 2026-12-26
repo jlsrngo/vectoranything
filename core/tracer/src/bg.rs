@@ -29,6 +29,44 @@ pub fn border_is_near_white(rgba: &[u8], w: u32, h: u32) -> bool {
         .is_some_and(|[r, g, b]| r >= 235 && g >= 235 && b >= 235)
 }
 
+/// Returns `true` when an image is genuinely black-and-white artwork (line art,
+/// silhouette, stamp) rather than a color image or continuous-tone grayscale photo.
+/// Tolerates anti-aliased edge grays and minor JPEG ringing.
+pub fn looks_pure_bw(rgba: &[u8], w: u32, h: u32) -> bool {
+    let (w, h) = (w as usize, h as usize);
+    let total = w * h;
+    if total == 0 || rgba.len() != total * 4 {
+        return false;
+    }
+    let stride = (total / 4096).max(1);
+    let (mut sampled, mut neutral, mut dark, mut light) = (0u64, 0u64, 0u64, 0u64);
+    for idx in (0..total).step_by(stride) {
+        let p = idx * 4;
+        if rgba[p + 3] < 128 {
+            continue;
+        }
+        let (r, g, b) = (rgba[p], rgba[p + 1], rgba[p + 2]);
+        let sat = r.max(g).max(b) - r.min(g).min(b);
+        if sat <= 20 {
+            neutral += 1;
+        }
+        let luma = (299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32) / 1000;
+        if luma <= 55 {
+            dark += 1;
+        } else if luma >= 200 {
+            light += 1;
+        }
+        sampled += 1;
+    }
+    if sampled < 16 {
+        return false;
+    }
+    let is_neutral = neutral * 100 >= sampled * 98;
+    let has_both = dark * 100 >= sampled * 2 && light * 100 >= sampled * 5;
+    let bimodal = (dark + light) * 100 >= sampled * 82;
+    is_neutral && has_both && bimodal
+}
+
 /// Estimates dominant opaque border color and clears 4-connected regions matching
 /// it within `tol` (0..=100) starting from the image perimeter.
 ///
