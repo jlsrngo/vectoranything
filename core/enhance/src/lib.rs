@@ -208,18 +208,49 @@ fn build_session(
     use ort::{ep, session::Session};
 
     let env = ort_env(models_dir)?;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
     if let Ok(builder) = Session::builder(env) {
-        if let Ok(mut dml) = builder.with_execution_providers([ep::DirectML::default().build().error_on_failure()]) {
-            if let Ok(session) = dml.commit_from_file(model_path) {
-                return Ok((session, "onnx-directml"));
+        if let Ok(builder) = builder.with_intra_threads(threads) {
+            if let Ok(mut dml) = builder.with_execution_providers([ep::DirectML::default().build().error_on_failure()]) {
+                if let Ok(session) = dml.commit_from_file(model_path) {
+                    return Ok((session, "onnx-directml"));
+                }
             }
         }
     }
-    let mut builder = Session::builder(env).map_err(|e| EnhanceError::Inference(e.to_string()))?;
+    let mut builder = Session::builder(env)
+        .map_err(|e| EnhanceError::Inference(e.to_string()))?
+        .with_intra_threads(threads)
+        .map_err(|e| EnhanceError::Inference(e.to_string()))?;
     let session = builder
         .commit_from_file(model_path)
         .map_err(|e| EnhanceError::Inference(e.to_string()))?;
     Ok((session, "onnx-cpu"))
+}
+
+#[cfg(feature = "onnx")]
+fn with_session<T>(
+    model_path: &std::path::Path,
+    models_dir: &std::path::Path,
+    f: impl FnOnce(&mut ort::session::Session, &'static str) -> Result<T, EnhanceError>,
+) -> Result<T, EnhanceError> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type Cache = HashMap<PathBuf, (ort::session::Session, &'static str)>;
+    static SESSIONS: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .map_err(|_| EnhanceError::Inference("Session cache terkunci.".into()))?;
+    if !guard.contains_key(model_path) {
+        let built = build_session(model_path, models_dir)?;
+        guard.insert(model_path.to_path_buf(), built);
+    }
+    let (session, backend) = guard.get_mut(model_path).expect("inserted above");
+    f(session, *backend)
 }
 
 #[cfg(feature = "onnx")]
@@ -233,47 +264,49 @@ fn run_onnx_sr(
 ) -> Result<EnhancedImage, EnhanceError> {
     use ort::value::Tensor;
 
-    let (mut session, backend) = build_session(model_path, models_dir)?;
     let (rgb, alpha) = split_rgba(rgba);
     let scale = kind.scale();
     let cfg = TileConfig {
-        tile_size: 192,
+        tile_size: 256,
         overlap: 16,
         scale,
     };
 
-    let (out_rgb, out_w, out_h) = process_tiled_rgb(&rgb, width, height, cfg, |tile, tw, th| {
-        let (twu, thu) = (tw as usize, th as usize);
-        let plane = twu * thu;
-        let mut chw = vec![0.0f32; 3 * plane];
-        for y in 0..thu {
-            for x in 0..twu {
-                let s = (y * twu + x) * 3;
-                let idx = y * twu + x;
-                chw[idx] = tile[s] as f32 / 255.0;
-                chw[plane + idx] = tile[s + 1] as f32 / 255.0;
-                chw[2 * plane + idx] = tile[s + 2] as f32 / 255.0;
+    let (out_rgb, out_w, out_h, backend) = with_session(model_path, models_dir, |session, backend| {
+        let (out_rgb, out_w, out_h) = process_tiled_rgb(&rgb, width, height, cfg, |tile, tw, th| {
+            let (twu, thu) = (tw as usize, th as usize);
+            let plane = twu * thu;
+            let mut chw = vec![0.0f32; 3 * plane];
+            for y in 0..thu {
+                for x in 0..twu {
+                    let s = (y * twu + x) * 3;
+                    let idx = y * twu + x;
+                    chw[idx] = tile[s] as f32 / 255.0;
+                    chw[plane + idx] = tile[s + 1] as f32 / 255.0;
+                    chw[2 * plane + idx] = tile[s + 2] as f32 / 255.0;
+                }
             }
-        }
-        let input = Tensor::from_array(([1usize, 3, thu, twu], chw))
-            .map_err(|e| e.to_string())?;
-        let outputs = session
-            .run(ort::inputs![input])
-            .map_err(|e| e.to_string())?;
-        let (shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| e.to_string())?;
-        let (oh, ow) = (shape[2] as usize, shape[3] as usize);
-        let out_plane = oh * ow;
-        let mut out = vec![0u8; out_plane * 3];
-        for i in 0..out_plane {
-            out[i * 3] = (data[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[i * 3 + 1] = (data[out_plane + i].clamp(0.0, 1.0) * 255.0).round() as u8;
-            out[i * 3 + 2] = (data[2 * out_plane + i].clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-        Ok(out)
-    })
-    .map_err(EnhanceError::Inference)?;
+            let input = Tensor::from_array(([1usize, 3, thu, twu], chw))
+                .map_err(|e| e.to_string())?;
+            let outputs = session
+                .run(ort::inputs![input])
+                .map_err(|e| e.to_string())?;
+            let (shape, data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| e.to_string())?;
+            let (oh, ow) = (shape[2] as usize, shape[3] as usize);
+            let out_plane = oh * ow;
+            let mut out = vec![0u8; out_plane * 3];
+            for i in 0..out_plane {
+                out[i * 3] = (data[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[i * 3 + 1] = (data[out_plane + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[i * 3 + 2] = (data[2 * out_plane + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            Ok(out)
+        })
+        .map_err(EnhanceError::Inference)?;
+        Ok((out_rgb, out_w, out_h, backend))
+    })?;
 
     let out_alpha = if alpha.iter().any(|&a| a < 255) {
         let a_img = image::GrayImage::from_raw(width, height, alpha)
@@ -305,7 +338,6 @@ fn run_onnx_u2netp(
     use ort::value::Tensor;
 
     const SIZE: usize = 320;
-    let (mut session, backend) = build_session(model_path, models_dir)?;
     let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())
         .ok_or_else(|| EnhanceError::Inference("Data RGBA tidak valid.".into()))?;
     let small = image::imageops::resize(
@@ -325,26 +357,29 @@ fn run_onnx_u2netp(
         chw[2 * plane + i] = (px[2] as f32 / 255.0 - mean[2]) / std[2];
     }
 
-    let input = Tensor::from_array(([1usize, 3, SIZE, SIZE], chw))
-        .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-    let outputs = session
-        .run(ort::inputs![input])
-        .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-    let (_, data) = outputs[0]
-        .try_extract_tensor::<f32>()
-        .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-    let mut lo = f32::INFINITY;
-    let mut hi = f32::NEG_INFINITY;
-    for &v in data.iter().take(plane) {
-        lo = lo.min(v);
-        hi = hi.max(v);
-    }
-    let span = (hi - lo).max(1e-6);
-    let mask_small: Vec<u8> = data
-        .iter()
-        .take(plane)
-        .map(|&v| (((v - lo) / span).clamp(0.0, 1.0) * 255.0).round() as u8)
-        .collect();
+    let (mask_small, backend) = with_session(model_path, models_dir, |session, backend| {
+        let input = Tensor::from_array(([1usize, 3, SIZE, SIZE], chw))
+            .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+        let outputs = session
+            .run(ort::inputs![input])
+            .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+        let (_, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &v in data.iter().take(plane) {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        let span = (hi - lo).max(1e-6);
+        let mask_small: Vec<u8> = data
+            .iter()
+            .take(plane)
+            .map(|&v| (((v - lo) / span).clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        Ok((mask_small, backend))
+    })?;
     let mask_img = image::GrayImage::from_raw(SIZE as u32, SIZE as u32, mask_small)
         .ok_or_else(|| EnhanceError::Inference("Mask output tidak valid.".into()))?;
     let mask = image::imageops::resize(&mask_img, width, height, image::imageops::FilterType::Triangle);

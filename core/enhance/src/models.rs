@@ -69,11 +69,24 @@ pub struct ModelStatus {
     pub file_bytes: Option<u64>,
 }
 
-/// Default local model directory: `./models` or `%LOCALAPPDATA%\VectorAnything\models`.
+/// Default local model directory: checks `./models`, `<exe_dir>/models`,
+/// up to 3 parent dirs of the executable (for `target/debug` or `target/release`),
+/// and `%LOCALAPPDATA%\VectorAnything\models`.
 pub fn default_models_dir() -> PathBuf {
     let local = PathBuf::from("models");
     if local.is_dir() {
         return local;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent();
+        for _ in 0..4 {
+            let Some(d) = dir else { break };
+            let candidate = d.join("models");
+            if candidate.is_dir() {
+                return candidate;
+            }
+            dir = d.parent();
+        }
     }
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
         let p = PathBuf::from(base).join("VectorAnything").join("models");
