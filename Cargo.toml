@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
-  "core/craft-geom",
-  "core/vectorcraft-trace",
+  "core/geom",
+  "core/trace",
   "core/tracer",
   "core/enhance",
   "ui",
@@ -48,10 +48,10 @@ opt-level = 2
 [profile.dev.package.tracer]
 opt-level = 2
 
-[profile.dev.package.vectorcraft-trace]
+[profile.dev.package.trace]
 opt-level = 2
 
-[profile.dev.package.craft-geom]
+[profile.dev.package.geom]
 opt-level = 2
 
 [profile.test]
@@ -66,10 +66,10 @@ debug = 0
 [profile.test.package.tracer]
 opt-level = 2
 
-[profile.test.package.vectorcraft-trace]
+[profile.test.package.trace]
 opt-level = 2
 
-[profile.test.package.craft-geom]
+[profile.test.package.geom]
 opt-level = 2
 
 [profile.release]
