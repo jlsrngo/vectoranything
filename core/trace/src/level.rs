@@ -5,7 +5,7 @@
 //! and gets few anchors. A second field can cut the region with straight sides (a Voronoi cell, for
 //! one); the outline then has corners where the two meet.
 
-use craft_geom::{BezPath, Point};
+use geom::{BezPath, Point};
 use kurbo::{CubicBez, ParamCurveNearest, Vec2};
 
 use crate::logo::{fit_cubics, loop_area2, loop_edges};
@@ -210,7 +210,7 @@ impl<'a> Level<'a> {
         let Some(_) = start else {
             let mut ring: Vec<Point> = turned.iter().map(|v| v.p).collect();
             ring.extend(ring.first().copied());
-            path.extend(ring.first().map(|&p| craft_geom::kurbo::PathEl::MoveTo(p)));
+            path.extend(ring.first().map(|&p| geom::kurbo::PathEl::MoveTo(p)));
             straight(&ring, tol, path);
             return;
         };
@@ -338,7 +338,7 @@ fn straight(p: &[Point], tol: f64, path: &mut BezPath) {
             .elements()
             .iter()
             .filter_map(|e| match e {
-                craft_geom::kurbo::PathEl::MoveTo(p) | craft_geom::kurbo::PathEl::LineTo(p) => Some(*p),
+                geom::kurbo::PathEl::MoveTo(p) | geom::kurbo::PathEl::LineTo(p) => Some(*p),
                 _ => None,
             })
             .collect();
@@ -370,7 +370,7 @@ fn straight_run(p: &[Point], tol: f64, path: &mut BezPath) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::kurbo::{PathEl, Shape};
+    use geom::kurbo::{PathEl, Shape};
 
     /// The field `v` of 40 × 40 samples.
     fn field(v: impl Fn(f64, f64) -> f64) -> Vec<f32> {
