@@ -3,6 +3,7 @@
 //! Raster-to-SVG tracing backend with edge flood-fill background removal and pure SVG serialization.
 
 mod bg;
+mod cleanup;
 mod svg;
 
 use trace::{Method, Mode, Palette, Raster, TraceError, TraceParams, trace_within};
@@ -365,7 +366,9 @@ pub fn trace_rgba(
         params.ignore_white = true;
         params.ignore_background = true;
     }
-    let result = match trace_within(&raster, &params, MAX_ANCHORS) {
+    let cleaned_raster = clean_for_trace(&raster, &params);
+    let active_raster = cleaned_raster.as_ref().unwrap_or(&raster);
+    let result = match trace_within(active_raster, &params, MAX_ANCHORS) {
         Ok(res) => {
             if bg_removed_by_logo || bg_removed_by_trace {
                 transparent = true;
@@ -380,7 +383,9 @@ pub fn trace_rgba(
                 fallback.ignore_background = true;
                 transparent = true;
             }
-            trace_within(&raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
+            let cleaned_fb = clean_for_trace(&raster, &fallback);
+            let fb_raster = cleaned_fb.as_ref().unwrap_or(&raster);
+            trace_within(fb_raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
         }
         Err(err) => return Err(format_trace_error(err)),
     };
@@ -390,6 +395,29 @@ pub fn trace_rgba(
     }
 
     Ok(svg::serialize(&result, width, height, transparent || (eff.mode == UiMode::Bw && eff.remove_bg)))
+}
+
+/// Runs two passes of original-pixel-guided AA sliver & false-hue cleanup for limited-color
+/// tracing. Preserves smooth gradients when `params.gradients` is enabled by only repainting
+/// pixels whose labels actually changed during cleanup.
+fn clean_for_trace(raster: &Raster, params: &TraceParams) -> Option<Raster> {
+    if params.mode != Mode::Color || params.palette != Palette::Limited || params.colors < 3 {
+        return None;
+    }
+    let (w, h) = (raster.width as usize, raster.height as usize);
+    let mut q = trace::quantize(raster, params);
+    let initial_labels = q.labels.clone();
+    let a1 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
+    trace::denoise(&mut q.labels, w, h, params.noise as usize);
+    let a2 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
+    trace::denoise(&mut q.labels, w, h, params.noise as usize);
+
+    let flat_repaint = !params.gradients;
+    if !flat_repaint && a1 + a2 == 0 {
+        return None;
+    }
+    let cleaned_rgba = cleanup::apply_cleaned_labels(&raster.rgba, &initial_labels, &q, flat_repaint);
+    Raster::new(raster.width, raster.height, cleaned_rgba).ok()
 }
 
 fn format_trace_error(err: TraceError) -> String {
