@@ -3,8 +3,8 @@ name = "tracer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "VectorAnything raster-to-SVG tracing engine"
+description = "VectorAnything raster-to-SVG tracing backend powered by vectorcraft-trace"
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+craft-geom = { path = "../craft-geom" }
+vectorcraft-trace = { path = "../vectorcraft-trace" }

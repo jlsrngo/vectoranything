@@ -1,13 +1,15 @@
 //! VectorAnything tracing crate.
 //!
-//! Wraps the pure-Rust raster-to-SVG engine behind a stable API so `ui` stays
-//! decoupled from the underlying tracing implementation (`vectorcraft-trace` can
-//! replace `engine.rs` later without touching UI code).
+//! Powered by `vectorcraft-trace` (MIT OR Apache-2.0, carved from `storytold/vectorcraft`),
+//! with edge flood-fill background removal and pure SVG serialization.
 
-#[allow(dead_code, clippy::all)]
-mod engine;
+mod bg;
+mod svg;
 
-use serde::Deserialize;
+use vectorcraft_trace::{Method, Mode, Palette, Raster, TraceError, TraceParams, trace_within};
+
+/// Cap anchor points so huge noisy photos fail cleanly instead of freezing the UI.
+const MAX_ANCHORS: usize = 250_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiMode {
@@ -160,29 +162,7 @@ pub struct TraceOutput {
     pub palette: Vec<PaletteSwatch>,
 }
 
-#[derive(Deserialize)]
-struct RawMeta {
-    ok: bool,
-    error: Option<String>,
-    #[serde(default)]
-    width: u32,
-    #[serde(default)]
-    height: u32,
-    #[serde(default)]
-    colors: usize,
-    #[serde(default)]
-    paths: usize,
-    #[serde(default)]
-    shapes: usize,
-    #[serde(default)]
-    bytes: usize,
-    #[serde(default)]
-    transparent: bool,
-    #[serde(default)]
-    palette: Vec<(String, f64)>,
-}
-
-/// Computes target working dimensions matching the web front end's `preparePixels`.
+/// Computes target working dimensions matching the front end's `preparePixels`.
 pub fn target_dimensions(nw: u32, nh: u32, detail: u32) -> (u32, u32) {
     if nw == 0 || nh == 0 {
         return (0, 0);
@@ -208,52 +188,126 @@ pub fn target_dimensions(nw: u32, nh: u32, detail: u32) -> (u32, u32) {
     (w, h)
 }
 
-/// Traces RGBA8 pixels into pure SVG + metadata.
+/// Maps UI settings to `vectorcraft_trace::TraceParams`.
+pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TraceParams {
+    let s = settings.clamped();
+    let detail = s.detail as f64;
+    let smoothing = s.smoothing as f64;
+
+    // Higher UI detail -> tighter curve fidelity & smaller minimum noise area.
+    let paths = (detail * 0.85 + (100.0 - smoothing) * 0.15).clamp(15.0, 96.0);
+    // Higher smoothing -> fewer forced sharp corners.
+    let corners = (92.0 - smoothing * 0.55).clamp(25.0, 95.0);
+    let noise = (28.0 - (detail - 10.0) * 0.26).round().clamp(3.0, 32.0) as u32;
+    let threshold = ((s.threshold as f64 / 100.0) * 255.0).round().clamp(1.0, 254.0) as u8;
+
+    let mode = match s.mode {
+        UiMode::Color if try_logo_mode => Mode::Logo,
+        UiMode::Color => Mode::Color,
+        UiMode::Gray => Mode::Grayscale,
+        UiMode::Bw => Mode::BlackAndWhite,
+    };
+
+    TraceParams {
+        mode,
+        threshold,
+        palette: if s.mode == UiMode::Color && s.colors >= 16 {
+            Palette::Automatic
+        } else {
+            Palette::Limited
+        },
+        colors: s.colors,
+        color_detail: (detail * 0.9 + 10.0).clamp(20.0, 95.0),
+        paths,
+        corners,
+        noise,
+        method: if s.colors >= 12 {
+            Method::Overlapping
+        } else {
+            Method::Abutting
+        },
+        // Non-white backgrounds are handled by `bg::remove_edge_background` before tracing;
+        // for B&W mode we also let vectorcraft drop pure white when `remove_bg` is enabled.
+        ignore_white: s.mode == UiMode::Bw && s.remove_bg,
+        ignore_background: s.mode == UiMode::Bw && s.remove_bg,
+        snap_curves_to_lines: s.mode == UiMode::Bw || s.colors <= 8,
+        shapes: s.mode != UiMode::Color || s.colors <= 10,
+        gradients: s.mode == UiMode::Color && s.colors >= 12 && !try_logo_mode,
+        fills: true,
+        strokes: false,
+        ..TraceParams::default()
+    }
+}
+
+/// Traces RGBA8 pixels into pure SVG + metadata using `vectorcraft-trace`.
 pub fn trace_rgba(
     rgba: &[u8],
     width: u32,
     height: u32,
     settings: TraceSettings,
 ) -> Result<TraceOutput, String> {
-    let s = settings.clamped();
-    let raw = engine::run_trace(
-        rgba,
-        width as usize,
-        height as usize,
-        s.mode.code(),
-        s.colors,
-        s.detail,
-        s.smoothing,
-        s.threshold,
-        s.remove_bg,
-        s.tol,
-    );
-    let text = String::from_utf8(raw).map_err(|_| "Keluaran mesin tidak valid (UTF-8).".to_string())?;
-    let (meta_line, svg) = text
-        .split_once('\n')
-        .ok_or_else(|| "Keluaran mesin tidak dikenali.".to_string())?;
-    let meta: RawMeta = serde_json::from_str(meta_line)
-        .map_err(|_| "Metadata mesin tidak bisa dibaca.".to_string())?;
-    if !meta.ok {
-        return Err(meta
-            .error
-            .unwrap_or_else(|| "Tidak ada bentuk yang bisa dijiplak.".to_string()));
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err("Ukuran gambar terlalu besar untuk diproses.".to_string());
     }
-    Ok(TraceOutput {
-        svg: svg.to_string(),
-        width: meta.width,
-        height: meta.height,
-        colors: meta.colors,
-        paths: meta.paths,
-        shapes: meta.shapes,
-        bytes: if meta.bytes > 0 { meta.bytes } else { svg.len() },
-        transparent: meta.transparent,
-        palette: meta
-            .palette
-            .into_iter()
-            .map(|(hex, pct)| PaletteSwatch { hex, pct })
-            .collect(),
-    })
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Dimensi gambar tidak valid.".to_string())?;
+    if rgba.len() != expected {
+        return Err("Data piksel tidak lengkap.".to_string());
+    }
+
+    let s = settings.clamped();
+    let mut data = rgba.to_vec();
+    let (has_opaque, mut transparent) = bg::alpha_summary(&data);
+    if !has_opaque {
+        return Err("Gambar seluruhnya transparan sehingga tidak ada bentuk yang bisa dijiplak.".to_string());
+    }
+
+    if s.remove_bg && s.mode != UiMode::Bw {
+        if bg::remove_edge_background(&mut data, width, height, s.tol) {
+            transparent = true;
+        }
+        let (still_opaque, _) = bg::alpha_summary(&data);
+        if !still_opaque {
+            return Err("Semua piksel terhapus sebagai latar. Turunkan nilai toleransi latar.".to_string());
+        }
+    }
+
+    let raster = Raster::new(width, height, data).map_err(format_trace_error)?;
+
+    // Try VectorCraft's crisp Flat Logo pipeline first on low-color opaque art;
+    // transparently fall back to Color mode if the image has gradients/photo tones.
+    let try_logo = s.mode == UiMode::Color && s.colors <= 8 && !s.remove_bg;
+    let params = to_trace_params(s, try_logo);
+    let result = match trace_within(&raster, &params, MAX_ANCHORS) {
+        Ok(res) => res,
+        Err(TraceError::NotFlat { .. }) if try_logo => {
+            let fallback = to_trace_params(s, false);
+            trace_within(&raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
+        }
+        Err(err) => return Err(format_trace_error(err)),
+    };
+
+    if result.paths.is_empty() {
+        return Err("Tidak ada bentuk yang bisa dijiplak. Coba naikkan detail atau ubah ambang.".to_string());
+    }
+
+    Ok(svg::serialize(&result, width, height, transparent || (s.mode == UiMode::Bw && s.remove_bg)))
+}
+
+fn format_trace_error(err: TraceError) -> String {
+    match err {
+        TraceError::Decode(_) => "Data gambar tidak valid.".to_string(),
+        TraceError::Empty => "Gambar kosong.".to_string(),
+        TraceError::TooLarge { .. } => "Ukuran gambar terlalu besar untuk diproses.".to_string(),
+        TraceError::NotFlat { .. } => "Gambar memiliki gradasi; gunakan mode Warna.".to_string(),
+        TraceError::BadPalette(c) => format!("Warna palet tidak valid: {c}"),
+        TraceError::TooComplex { .. } => {
+            "Hasil vektor terlalu kompleks. Turunkan detail atau jumlah warna.".to_string()
+        }
+        TraceError::Cancelled => "Proses penjiplakan dibatalkan.".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -275,6 +329,23 @@ mod tests {
         buf
     }
 
+    fn circle_sample(w: u32, h: u32) -> Vec<u8> {
+        let (cx, cy, r2) = (w as f32 / 2.0, h as f32 / 2.0, (w.min(h) as f32 * 0.3) .powi(2));
+        let mut buf = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                if dx * dx + dy * dy <= r2 {
+                    buf.extend_from_slice(&[23, 24, 18, 255]);
+                } else {
+                    buf.extend_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        buf
+    }
+
     #[test]
     fn traces_all_presets_to_pure_svg() {
         let rgba = rect_sample(96, 96);
@@ -285,7 +356,17 @@ mod tests {
             assert!(!out.svg.contains("<image"), "{preset:?} must not embed <image>");
             assert!(out.shapes > 0 && out.paths > 0);
             assert!(out.colors >= 1);
+            assert!(!out.palette.is_empty());
         }
+    }
+
+    #[test]
+    fn recognizes_clean_circle_shape() {
+        let rgba = circle_sample(120, 120);
+        let out = trace_rgba(&rgba, 120, 120, Preset::Logo.settings()).unwrap();
+        assert!(out.svg.contains("<circle") || out.svg.contains("<ellipse") || out.svg.contains("<path"));
+        assert!(out.transparent);
+        assert!(out.colors >= 1);
     }
 
     #[test]
@@ -302,5 +383,40 @@ mod tests {
         let (w2, h2) = target_dimensions(100, 50, 68);
         assert_eq!(w2, 420);
         assert_eq!(h2, 210);
+    }
+
+    #[test]
+    fn all_modes_produce_valid_svg() {
+        let rgba = rect_sample(80, 80);
+        for mode in [UiMode::Color, UiMode::Gray, UiMode::Bw] {
+            let s = TraceSettings { mode, remove_bg: false, ..Preset::Ilustrasi.settings() };
+            let out = trace_rgba(&rgba, 80, 80, s).unwrap();
+            assert!(out.svg.starts_with("<svg"));
+            assert!(out.svg.ends_with("</svg>"));
+        }
+    }
+
+    #[test]
+    fn traces_sample_photo() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/assets/ladang-poppies.jpg");
+        let bytes = std::fs::read(path).expect("sample photo missing");
+        let raw = vectorcraft_trace::Raster::decode(&bytes).expect("decode sample photo");
+        let s = Preset::Ilustrasi.settings();
+        let (tw, th) = target_dimensions(raw.width, raw.height, s.detail);
+        let scaled = vectorcraft_trace::Raster::fitted(&raw, (tw as u64) * (th as u64));
+        let t0 = std::time::Instant::now();
+        let out = trace_rgba(&scaled.rgba, scaled.width, scaled.height, s).expect("trace sample photo");
+        eprintln!(
+            "ladang-poppies: {}x{} -> {} colors, {} shapes, {} paths, {} bytes, {:.0}ms",
+            scaled.width,
+            scaled.height,
+            out.colors,
+            out.shapes,
+            out.paths,
+            out.bytes,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        assert!(out.svg.starts_with("<svg") && !out.svg.contains("<image"));
+        assert!(out.shapes > 0 && out.colors >= 2);
     }
 }

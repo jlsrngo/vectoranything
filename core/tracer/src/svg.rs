@@ -1,0 +1,269 @@
+//! Pure SVG serializer for `vectorcraft_trace::TraceResult`.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use craft_geom::{PathData, PathEl};
+use vectorcraft_trace::{TraceResult, TracedGradient, TracedShape};
+
+use crate::{PaletteSwatch, TraceOutput};
+
+/// Serializes a `TraceResult` into a standalone pure SVG document (no `<image>`).
+pub fn serialize(result: &TraceResult, width: u32, height: u32, transparent: bool) -> TraceOutput {
+    let mut defs = String::new();
+    let mut body = String::new();
+    let mut color_pixels: HashMap<[u8; 3], usize> = HashMap::new();
+    let mut total_pixels: usize = 0;
+    let mut grad_id = 0usize;
+
+    for tp in &result.paths {
+        *color_pixels.entry(tp.color).or_default() += tp.pixels;
+        total_pixels += tp.pixels;
+
+        let fill_attr = if let Some(grad) = &tp.gradient {
+            grad_id += 1;
+            let id = format!("va-g{grad_id}");
+            write_gradient_def(&mut defs, &id, grad);
+            format!("url(#{id})")
+        } else {
+            hex_color(tp.color)
+        };
+
+        if let Some(stroke_w) = tp.stroke {
+            let d = path_to_d(&tp.path);
+            if d.is_empty() {
+                continue;
+            }
+            let cap = if tp.square_caps { "square" } else { "round" };
+            let _ = write!(
+                body,
+                r#"<path d="{d}" fill="none" stroke="{}" stroke-width="{}" stroke-linecap="{cap}" stroke-linejoin="round"/>"#,
+                hex_color(tp.color),
+                fmt_num(stroke_w.max(0.25))
+            );
+            continue;
+        }
+
+        if let Some(shape) = tp.shape {
+            if write_shape(&mut body, shape, &fill_attr) {
+                continue;
+            }
+        }
+
+        let d = path_to_d(&tp.path);
+        if d.is_empty() {
+            continue;
+        }
+        let _ = write!(body, r#"<path d="{d}" fill="{fill_attr}"/>"#);
+    }
+
+    let mut svg = String::with_capacity(defs.len() + body.len() + 160);
+    let _ = write!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"#
+    );
+    if !defs.is_empty() {
+        let _ = write!(svg, "<defs>{defs}</defs>");
+    }
+    svg.push_str(&body);
+    svg.push_str("</svg>");
+
+    let mut palette_entries: Vec<([u8; 3], usize)> = color_pixels.into_iter().collect();
+    palette_entries.sort_by(|a, b| b.1.cmp(&a.1));
+    let palette: Vec<PaletteSwatch> = palette_entries
+        .iter()
+        .map(|&(rgb, px)| PaletteSwatch {
+            hex: hex_color(rgb),
+            pct: if total_pixels > 0 {
+                (px as f64 / total_pixels as f64) * 100.0
+            } else {
+                0.0
+            },
+        })
+        .collect();
+
+    let shapes = result.paths.len();
+    let paths = result.paths.iter().map(|p| p.path.subpaths.len().max(1)).sum();
+    let bytes = svg.len();
+
+    TraceOutput {
+        svg,
+        width,
+        height,
+        colors: palette.len(),
+        paths,
+        shapes,
+        bytes,
+        transparent,
+        palette,
+    }
+}
+
+fn write_gradient_def(out: &mut String, id: &str, grad: &TracedGradient) {
+    let _ = write!(
+        out,
+        r#"<linearGradient id="{id}" gradientUnits="userSpaceOnUse" x1="{}" y1="{}" x2="{}" y2="{}">"#,
+        fmt_num(grad.start.x),
+        fmt_num(grad.start.y),
+        fmt_num(grad.end.x),
+        fmt_num(grad.end.y)
+    );
+    for &(offset, rgb) in &grad.stops {
+        let _ = write!(
+            out,
+            r#"<stop offset="{}" stop-color="{}"/>"#,
+            fmt_num(offset.clamp(0.0, 1.0)),
+            hex_color(rgb)
+        );
+    }
+    out.push_str("</linearGradient>");
+}
+
+fn write_shape(out: &mut String, shape: TracedShape, fill: &str) -> bool {
+    match shape {
+        TracedShape::Rectangle { center, width, height, radius, rotation } => {
+            if !center.x.is_finite() || !center.y.is_finite() || width <= 0.0 || height <= 0.0 {
+                return false;
+            }
+            let x = center.x - width * 0.5;
+            let y = center.y - height * 0.5;
+            let rx = if radius > 0.0 {
+                format!(r#" rx="{}" ry="{}""#, fmt_num(radius), fmt_num(radius))
+            } else {
+                String::new()
+            };
+            let tr = if rotation.abs() > 0.05 {
+                format!(
+                    r#" transform="rotate({} {} {})""#,
+                    fmt_num(rotation),
+                    fmt_num(center.x),
+                    fmt_num(center.y)
+                )
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                out,
+                r#"<rect x="{}" y="{}" width="{}" height="{}"{rx}{tr} fill="{fill}"/>"#,
+                fmt_num(x),
+                fmt_num(y),
+                fmt_num(width),
+                fmt_num(height)
+            );
+            true
+        }
+        TracedShape::Ellipse { center, rx, ry, rotation } => {
+            if !center.x.is_finite() || !center.y.is_finite() || rx <= 0.0 || ry <= 0.0 {
+                return false;
+            }
+            if (rx - ry).abs() <= 0.05 && rotation.abs() <= 0.05 {
+                let _ = write!(
+                    out,
+                    r#"<circle cx="{}" cy="{}" r="{}" fill="{fill}"/>"#,
+                    fmt_num(center.x),
+                    fmt_num(center.y),
+                    fmt_num((rx + ry) * 0.5)
+                );
+            } else {
+                let tr = if rotation.abs() > 0.05 {
+                    format!(
+                        r#" transform="rotate({} {} {})""#,
+                        fmt_num(rotation),
+                        fmt_num(center.x),
+                        fmt_num(center.y)
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = write!(
+                    out,
+                    r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}"{tr} fill="{fill}"/>"#,
+                    fmt_num(center.x),
+                    fmt_num(center.y),
+                    fmt_num(rx),
+                    fmt_num(ry)
+                );
+            }
+            true
+        }
+        TracedShape::Polygon { center, radius, sides, rotation } => {
+            if sides < 3 || radius <= 0.0 || !center.x.is_finite() || !center.y.is_finite() {
+                return false;
+            }
+            let mut pts = String::new();
+            for i in 0..sides {
+                let angle = (rotation - 90.0).to_radians()
+                    + (i as f64) * std::f64::consts::TAU / (sides as f64);
+                let px = center.x + radius * angle.cos();
+                let py = center.y + radius * angle.sin();
+                if i > 0 {
+                    pts.push(' ');
+                }
+                let _ = write!(pts, "{},{}", fmt_num(px), fmt_num(py));
+            }
+            let _ = write!(out, r#"<polygon points="{pts}" fill="{fill}"/>"#);
+            true
+        }
+    }
+}
+
+fn path_to_d(path: &PathData) -> String {
+    let mut out = String::new();
+    for el in path.to_bezpath().elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                let _ = write!(out, "M{} {}", fmt_num(p.x), fmt_num(p.y));
+            }
+            PathEl::LineTo(p) => {
+                let _ = write!(out, " L{} {}", fmt_num(p.x), fmt_num(p.y));
+            }
+            PathEl::QuadTo(c, p) => {
+                let _ = write!(
+                    out,
+                    " Q{} {} {} {}",
+                    fmt_num(c.x),
+                    fmt_num(c.y),
+                    fmt_num(p.x),
+                    fmt_num(p.y)
+                );
+            }
+            PathEl::CurveTo(c1, c2, p) => {
+                let _ = write!(
+                    out,
+                    " C{} {} {} {} {} {}",
+                    fmt_num(c1.x),
+                    fmt_num(c1.y),
+                    fmt_num(c2.x),
+                    fmt_num(c2.y),
+                    fmt_num(p.x),
+                    fmt_num(p.y)
+                );
+            }
+            PathEl::ClosePath => {
+                out.push('Z');
+            }
+        }
+    }
+    out
+}
+
+fn hex_color(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+fn fmt_num(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
+    let rounded = (v * 100.0).round() / 100.0;
+    let clean = if rounded == -0.0 { 0.0 } else { rounded };
+    if (clean - clean.round()).abs() < 1e-6 {
+        format!("{}", clean.round() as i64)
+    } else {
+        let s = format!("{clean:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
