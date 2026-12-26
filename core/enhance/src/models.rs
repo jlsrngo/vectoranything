@@ -1,0 +1,115 @@
+//! Local ONNX model manifest and discovery (no network I/O).
+
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+/// Available AI preprocessing models (all permissive BSD-3 / Apache-2.0 licenses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelKind {
+    /// Denoise & de-JPEG artifact cleanup (`realesr-general-wdn-x4v3.onnx`, ~4.9 MB, BSD-3-Clause).
+    Denoise,
+    /// Edge-sharpening for flat art, logos & anime (`RealESRGAN_x4plus_anime_6B.onnx`, ~8.6 MB, BSD-3-Clause).
+    SharpenArt,
+    /// Salient subject foreground mask (`u2netp.onnx`, ~4.7 MB, Apache-2.0).
+    RemoveBg,
+}
+
+impl ModelKind {
+    pub const ALL: &'static [ModelKind] = &[
+        ModelKind::Denoise,
+        ModelKind::SharpenArt,
+        ModelKind::RemoveBg,
+    ];
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            ModelKind::Denoise => "realesr-general-wdn-x4v3.onnx",
+            ModelKind::SharpenArt => "RealESRGAN_x4plus_anime_6B.onnx",
+            ModelKind::RemoveBg => "u2netp.onnx",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ModelKind::Denoise => "Bersihkan JPEG / noise",
+            ModelKind::SharpenArt => "Tajamkan ilustrasi & logo",
+            ModelKind::RemoveBg => "Hapus latar pintar (AI)",
+        }
+    }
+
+    pub fn license(self) -> &'static str {
+        match self {
+            ModelKind::Denoise | ModelKind::SharpenArt => "BSD-3-Clause",
+            ModelKind::RemoveBg => "Apache-2.0",
+        }
+    }
+
+    pub fn scale(self) -> u32 {
+        match self {
+            ModelKind::Denoise | ModelKind::SharpenArt => 4,
+            ModelKind::RemoveBg => 1,
+        }
+    }
+
+    pub fn expected_bytes_approx(self) -> &'static str {
+        match self {
+            ModelKind::Denoise => "~4.9 MB",
+            ModelKind::SharpenArt => "~8.6 MB",
+            ModelKind::RemoveBg => "~4.7 MB",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelStatus {
+    pub kind: ModelKind,
+    pub path: PathBuf,
+    pub available: bool,
+    pub file_bytes: Option<u64>,
+}
+
+/// Default local model directory: `./models` or `%LOCALAPPDATA%\VectorAnything\models`.
+pub fn default_models_dir() -> PathBuf {
+    let local = PathBuf::from("models");
+    if local.is_dir() {
+        return local;
+    }
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        let p = PathBuf::from(base).join("VectorAnything").join("models");
+        if p.is_dir() {
+            return p;
+        }
+    }
+    local
+}
+
+/// Checks presence and file size of all known models inside `dir`.
+pub fn inspect_models(dir: &Path) -> Vec<ModelStatus> {
+    ModelKind::ALL
+        .iter()
+        .copied()
+        .map(|kind| {
+            let path = dir.join(kind.filename());
+            let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file());
+            ModelStatus {
+                kind,
+                path,
+                available: meta.is_some(),
+                file_bytes: meta.map(|m| m.len()),
+            }
+        })
+        .collect()
+}
+
+/// Computes lowercase hex SHA-256 of a local file.
+pub fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
+    let bytes = std::fs::read(path)?;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
