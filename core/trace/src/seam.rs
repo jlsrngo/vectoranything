@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use craft_geom::{Anchor, PathData, Point, SubPath};
+use geom::{Anchor, PathData, Point, SubPath};
 
 use crate::{Method, Mode, TraceParams, TracedPath};
 
