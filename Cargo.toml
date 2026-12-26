@@ -1,0 +1,17 @@
+[package]
+name = "vectoranything"
+version = "1.0.0"
+edition = "2021"
+autobins = false
+description = "VectorAnything - raster to vector tracing engine, compiled to WebAssembly"
+
+[lib]
+path = "src/main.rs"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
