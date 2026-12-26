@@ -29,6 +29,81 @@ pub fn border_is_near_white(rgba: &[u8], w: u32, h: u32) -> bool {
         .is_some_and(|[r, g, b]| r >= 235 && g >= 235 && b >= 235)
 }
 
+/// Snaps near-black (`<= 6`) and near-white (`>= 249`) opaque pixels to exact
+/// `#000000` / `#ffffff`, removing JPEG and AI-denoiser clamp residue (e.g. `#fdfefe`,
+/// `#040203`) so background detection and color quantization stay crisp.
+pub fn snap_extremes(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        if px[3] < 128 {
+            continue;
+        }
+        let (r, g, b) = (px[0], px[1], px[2]);
+        if r >= 249 && g >= 249 && b >= 249 {
+            px[0] = 255;
+            px[1] = 255;
+            px[2] = 255;
+        } else if r <= 6 && g <= 6 && b <= 6 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        }
+    }
+}
+
+/// Computes Otsu's optimal bimodal luma threshold over opaque pixels, returned as a
+/// UI percentage (`15..=85`). Falls back to `48` when the image has too little contrast.
+pub fn otsu_threshold(rgba: &[u8]) -> u32 {
+    let mut hist = [0u64; 256];
+    let mut total = 0u64;
+    for px in rgba.chunks_exact(4) {
+        if px[3] < 128 {
+            continue;
+        }
+        let luma = (299u32 * px[0] as u32 + 587u32 * px[1] as u32 + 114u32 * px[2] as u32 + 500) / 1000;
+        hist[luma.min(255) as usize] += 1;
+        total += 1;
+    }
+    if total == 0 {
+        return 48;
+    }
+    let sum_all: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| i as f64 * c as f64)
+        .sum();
+    let (mut w_bg, mut sum_bg, mut best_var) = (0u64, 0.0f64, -1.0f64);
+    let (mut tie_sum, mut tie_count) = (0u64, 0u64);
+    for (t, &c) in hist.iter().enumerate() {
+        w_bg += c;
+        if w_bg == 0 {
+            continue;
+        }
+        let w_fg = total - w_bg;
+        if w_fg == 0 {
+            break;
+        }
+        sum_bg += t as f64 * c as f64;
+        let mean_bg = sum_bg / w_bg as f64;
+        let mean_fg = (sum_all - sum_bg) / w_fg as f64;
+        let diff = mean_bg - mean_fg;
+        let var = (w_bg as f64) * (w_fg as f64) * diff * diff;
+        if var > best_var + 1e-6 {
+            best_var = var;
+            tie_sum = t as u64;
+            tie_count = 1;
+        } else if (var - best_var).abs() <= 1e-6 {
+            // Take the midpoint across flat plateaus (e.g. crisp 0/255 art).
+            tie_sum += t as u64;
+            tie_count += 1;
+        }
+    }
+    if best_var <= 0.0 || tie_count == 0 {
+        return 48;
+    }
+    let best_t = tie_sum as f64 / tie_count as f64;
+    ((best_t / 255.0) * 100.0).round().clamp(35.0, 68.0) as u32
+}
+
 /// Returns `true` when an image is genuinely black-and-white artwork (line art,
 /// silhouette, stamp) rather than a color image or continuous-tone grayscale photo.
 /// Tolerates anti-aliased edge grays and minor JPEG ringing.

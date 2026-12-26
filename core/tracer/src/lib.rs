@@ -273,26 +273,41 @@ pub fn trace_rgba(
         return Err("Gambar seluruhnya transparan sehingga tidak ada bentuk yang bisa dijiplak.".to_string());
     }
 
+    // Snap near-white/near-black JPEG & AI-denoiser residue on logo/B&W artwork so
+    // backgrounds don't turn into off-white `#fdfefe` layers or extra dark palette bins.
+    if s.mode == UiMode::Bw || (s.mode == UiMode::Color && s.colors <= 8) {
+        bg::snap_extremes(&mut data);
+    }
+
     // Pure B&W artwork (line art / silhouettes with anti-aliased gray edges) traced in
     // Color mode creates dozens of ugly gray blotches. Auto-switch to clean B&W so output
     // stays crisp, minimal, and hand-traced (while keeping grayscale photos untouched).
     let near_white_border = bg::border_is_near_white(&data, width, height);
     let is_pure_bw = bg::looks_pure_bw(&data, width, height);
+    if is_pure_bw && s.mode == UiMode::Color && s.colors > 8 {
+        bg::snap_extremes(&mut data);
+    }
     let auto_bw = s.mode == UiMode::Color && is_pure_bw;
+    let auto_bw_threshold = || {
+        let otsu = bg::otsu_threshold(&data);
+        // On crisp black-on-white art, cap at 48% so AA gray gaps stay open instead of
+        // merging under a white-skewed Otsu split; faded scans keep full Otsu range.
+        if near_white_border {
+            otsu.min(48)
+        } else {
+            otsu
+        }
+    };
     let eff = if auto_bw {
         TraceSettings {
             mode: UiMode::Bw,
-            // Color presets hide the B&W threshold slider (default 55), which swallows
-            // thin anti-aliased white gaps between needles/petals into black.
-            threshold: s.threshold.min(48),
+            threshold: auto_bw_threshold(),
             remove_bg: s.remove_bg && near_white_border,
             ..s
         }
     } else if s.mode == UiMode::Bw && is_pure_bw && s.threshold == 55 {
-        // Default Line art threshold (55%) also merges 1-2px AA gaps in pure B&W art;
-        // lower to 48% only at the untouched default so manual slider drags stay exact.
         TraceSettings {
-            threshold: 48,
+            threshold: auto_bw_threshold(),
             ..s
         }
     } else {
@@ -555,6 +570,43 @@ mod tests {
                 out.shapes
             );
         }
+    }
+
+    #[test]
+    fn snap_extremes_and_otsu_work_cleanly() {
+        let mut rgba = vec![
+            252, 250, 255, 255, // near-white -> #ffffff
+            3, 5, 2, 255,       // near-black -> #000000
+            120, 125, 130, 255, // midtone untouched
+            250, 250, 250, 0,   // transparent untouched
+        ];
+        bg::snap_extremes(&mut rgba);
+        assert_eq!(&rgba[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&rgba[4..8], &[0, 0, 0, 255]);
+        assert_eq!(&rgba[8..12], &[120, 125, 130, 255]);
+        assert_eq!(&rgba[12..16], &[250, 250, 250, 0]);
+
+        // Crisp 0/255 bimodal image -> Otsu midpoint near 50%.
+        let mut bw = Vec::with_capacity(200 * 4);
+        for _ in 0..100 {
+            bw.extend_from_slice(&[0, 0, 0, 255]);
+        }
+        for _ in 0..100 {
+            bw.extend_from_slice(&[255, 255, 255, 255]);
+        }
+        let t_bw = bg::otsu_threshold(&bw);
+        assert!((48..=52).contains(&t_bw), "expected ~50, got {t_bw}");
+
+        // Faded dark-gray ink (90) on off-white paper (240) -> midpoint ~65%.
+        let mut faded = Vec::with_capacity(200 * 4);
+        for _ in 0..100 {
+            faded.extend_from_slice(&[90, 90, 90, 255]);
+        }
+        for _ in 0..100 {
+            faded.extend_from_slice(&[240, 240, 240, 255]);
+        }
+        let t_faded = bg::otsu_threshold(&faded);
+        assert!((60..=68).contains(&t_faded), "expected ~65, got {t_faded}");
     }
 
     #[test]

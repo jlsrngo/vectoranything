@@ -211,7 +211,9 @@ fn path_to_d(path: &PathData) -> String {
     let mut out = String::new();
     let mut cur = geom::Point::ZERO;
     let mut start = geom::Point::ZERO;
-    for el in path.to_bezpath().elements() {
+    let bez = path.to_bezpath();
+    let elements = bez.elements();
+    for (i, el) in elements.iter().enumerate() {
         match *el {
             PathEl::MoveTo(p) => {
                 if !out.is_empty() {
@@ -222,12 +224,19 @@ fn path_to_d(path: &PathData) -> String {
                 start = p;
             }
             PathEl::LineTo(p) => {
+                // Skip zero-length moves and redundant closing lines directly before `Z`.
+                if points_close(cur, p) || (tail_closes_at_start(&elements[i + 1..], start) && points_close(p, start)) {
+                    cur = p;
+                    continue;
+                }
                 let _ = write!(out, " L{} {}", fmt_num(p.x), fmt_num(p.y));
                 cur = p;
             }
             PathEl::QuadTo(c, p) => {
                 if point_line_dist(c, cur, p) <= 0.05 {
-                    let _ = write!(out, " L{} {}", fmt_num(p.x), fmt_num(p.y));
+                    if !points_close(cur, p) && !(tail_closes_at_start(&elements[i + 1..], start) && points_close(p, start)) {
+                        let _ = write!(out, " L{} {}", fmt_num(p.x), fmt_num(p.y));
+                    }
                 } else {
                     let _ = write!(
                         out,
@@ -243,7 +252,9 @@ fn path_to_d(path: &PathData) -> String {
             PathEl::CurveTo(c1, c2, p) => {
                 // Convert virtually straight cubics into crisp SVG line segments.
                 if point_line_dist(c1, cur, p) <= 0.05 && point_line_dist(c2, cur, p) <= 0.05 {
-                    let _ = write!(out, " L{} {}", fmt_num(p.x), fmt_num(p.y));
+                    if !points_close(cur, p) && !(tail_closes_at_start(&elements[i + 1..], start) && points_close(p, start)) {
+                        let _ = write!(out, " L{} {}", fmt_num(p.x), fmt_num(p.y));
+                    }
                 } else {
                     let _ = write!(
                         out,
@@ -265,6 +276,22 @@ fn path_to_d(path: &PathData) -> String {
         }
     }
     out
+}
+
+fn points_close(a: geom::Point, b: geom::Point) -> bool {
+    (a.x - b.x).abs() <= 0.01 && (a.y - b.y).abs() <= 0.01
+}
+
+/// True when `rest` reaches `ClosePath` with only zero-length moves at `start`.
+fn tail_closes_at_start(rest: &[PathEl], start: geom::Point) -> bool {
+    for el in rest {
+        match *el {
+            PathEl::ClosePath => return true,
+            PathEl::LineTo(p) if points_close(p, start) => continue,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn point_line_dist(p: geom::Point, a: geom::Point, b: geom::Point) -> f64 {
@@ -292,5 +319,27 @@ fn fmt_num(v: f64) -> String {
     } else {
         let s = format!("{clean:.2}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geom::{Point, SubPath};
+
+    #[test]
+    fn drops_redundant_closing_line_and_duplicate_points() {
+        let sp = SubPath::polyline(
+            &[
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 10.0),
+                Point::new(0.0, 0.0),
+            ],
+            true,
+        );
+        let d = path_to_d(&PathData { subpaths: vec![sp] });
+        assert_eq!(d, "M0 0 L10 0 L10 10Z");
     }
 }
