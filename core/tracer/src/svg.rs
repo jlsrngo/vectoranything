@@ -209,6 +209,8 @@ fn write_shape(out: &mut String, shape: TracedShape, fill: &str) -> bool {
 
 fn path_to_d(path: &PathData) -> String {
     let mut out = String::new();
+    let mut cur = geom::Point::ZERO;
+    let mut start = geom::Point::ZERO;
     for el in path.to_bezpath().elements() {
         match *el {
             PathEl::MoveTo(p) => {
@@ -216,38 +218,63 @@ fn path_to_d(path: &PathData) -> String {
                     out.push(' ');
                 }
                 let _ = write!(out, "M{} {}", fmt_num(p.x), fmt_num(p.y));
+                cur = p;
+                start = p;
             }
             PathEl::LineTo(p) => {
                 let _ = write!(out, " L{} {}", fmt_num(p.x), fmt_num(p.y));
+                cur = p;
             }
             PathEl::QuadTo(c, p) => {
-                let _ = write!(
-                    out,
-                    " Q{} {} {} {}",
-                    fmt_num(c.x),
-                    fmt_num(c.y),
-                    fmt_num(p.x),
-                    fmt_num(p.y)
-                );
+                if point_line_dist(c, cur, p) <= 0.05 {
+                    let _ = write!(out, " L{} {}", fmt_num(p.x), fmt_num(p.y));
+                } else {
+                    let _ = write!(
+                        out,
+                        " Q{} {} {} {}",
+                        fmt_num(c.x),
+                        fmt_num(c.y),
+                        fmt_num(p.x),
+                        fmt_num(p.y)
+                    );
+                }
+                cur = p;
             }
             PathEl::CurveTo(c1, c2, p) => {
-                let _ = write!(
-                    out,
-                    " C{} {} {} {} {} {}",
-                    fmt_num(c1.x),
-                    fmt_num(c1.y),
-                    fmt_num(c2.x),
-                    fmt_num(c2.y),
-                    fmt_num(p.x),
-                    fmt_num(p.y)
-                );
+                // Convert virtually straight cubics into crisp SVG line segments.
+                if point_line_dist(c1, cur, p) <= 0.05 && point_line_dist(c2, cur, p) <= 0.05 {
+                    let _ = write!(out, " L{} {}", fmt_num(p.x), fmt_num(p.y));
+                } else {
+                    let _ = write!(
+                        out,
+                        " C{} {} {} {} {} {}",
+                        fmt_num(c1.x),
+                        fmt_num(c1.y),
+                        fmt_num(c2.x),
+                        fmt_num(c2.y),
+                        fmt_num(p.x),
+                        fmt_num(p.y)
+                    );
+                }
+                cur = p;
             }
             PathEl::ClosePath => {
                 out.push('Z');
+                cur = start;
             }
         }
     }
     out
+}
+
+fn point_line_dist(p: geom::Point, a: geom::Point, b: geom::Point) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-12 {
+        return ((p.x - a.x).powi(2) + (p.y - a.y).powi(2)).sqrt();
+    }
+    ((dy * p.x - dx * p.y + b.x * a.y - b.y * a.x).abs()) / len_sq.sqrt()
 }
 
 fn hex_color(rgb: [u8; 3]) -> String {

@@ -19,6 +19,16 @@ pub fn alpha_summary(rgba: &[u8]) -> (bool, bool) {
     (has_opaque, has_transparent)
 }
 
+/// Returns `true` when the dominant opaque border color is white / near-white.
+pub fn border_is_near_white(rgba: &[u8], w: u32, h: u32) -> bool {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || rgba.len() != w * h * 4 {
+        return false;
+    }
+    estimate_border_color(rgba, w, h)
+        .is_some_and(|[r, g, b]| r >= 235 && g >= 235 && b >= 235)
+}
+
 /// Estimates dominant opaque border color and clears 4-connected regions matching
 /// it within `tol` (0..=100) starting from the image perimeter.
 ///

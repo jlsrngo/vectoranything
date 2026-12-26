@@ -193,11 +193,12 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
     let detail = s.detail as f64;
     let smoothing = s.smoothing as f64;
 
-    // Higher UI detail -> tighter curve fidelity & smaller minimum noise area.
-    let paths = (detail * 0.85 + (100.0 - smoothing) * 0.15).clamp(15.0, 96.0);
-    // Higher smoothing -> fewer forced sharp corners.
-    let corners = (92.0 - smoothing * 0.55).clamp(25.0, 95.0);
-    let noise = (28.0 - (detail - 10.0) * 0.26).round().clamp(3.0, 32.0) as u32;
+    // Tune toward trace engine's smooth Bezier sweet spot: avoid excessive path fidelity
+    // that traces pixel staircases into jagged segments.
+    let paths = (32.0 + detail * 0.42 - smoothing * 0.14).clamp(15.0, 82.0);
+    // Higher smoothing -> softer tangents & fewer forced sharp corners.
+    let corners = (88.0 - smoothing * 0.52).clamp(25.0, 92.0);
+    let noise = (24.0 - (detail - 10.0) * 0.22).round().clamp(3.0, 28.0) as u32;
     let threshold = ((s.threshold as f64 / 100.0) * 255.0).round().clamp(1.0, 254.0) as u8;
 
     let mode = match s.mode {
@@ -206,6 +207,10 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
         UiMode::Gray => Mode::Grayscale,
         UiMode::Bw => Mode::BlackAndWhite,
     };
+
+    // For B&W and Logo modes, `ignore_white: true` with `ignore_background: false` drops
+    // both outer white AND inner white cutouts (letters, stars) as true transparent holes.
+    let drop_white = s.remove_bg && (s.mode == UiMode::Bw || try_logo_mode);
 
     TraceParams {
         mode,
@@ -225,11 +230,9 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
         } else {
             Method::Abutting
         },
-        // Non-white backgrounds are handled by `bg::remove_edge_background` before tracing;
-        // for B&W mode we also let trace drop pure white when `remove_bg` is enabled.
-        ignore_white: s.mode == UiMode::Bw && s.remove_bg,
-        ignore_background: s.mode == UiMode::Bw && s.remove_bg,
-        snap_curves_to_lines: s.mode == UiMode::Bw || s.colors <= 8,
+        ignore_white: drop_white,
+        ignore_background: false,
+        snap_curves_to_lines: try_logo_mode || (s.mode == UiMode::Bw && s.smoothing < 45),
         shapes: s.mode != UiMode::Color || s.colors <= 10,
         gradients: s.mode == UiMode::Color && s.colors >= 12 && !try_logo_mode,
         fills: true,
@@ -263,7 +266,13 @@ pub fn trace_rgba(
         return Err("Gambar seluruhnya transparan sehingga tidak ada bentuk yang bisa dijiplak.".to_string());
     }
 
-    if s.remove_bg && s.mode != UiMode::Bw {
+    // Try crisp Flat Logo pipeline first on low-color art BEFORE edge flood-fill,
+    // so anti-aliased edge pixels remain intact for sub-pixel curve fitting.
+    let near_white_border = bg::border_is_near_white(&data, width, height);
+    let try_logo = s.mode == UiMode::Color && s.colors <= 8 && (!s.remove_bg || near_white_border);
+
+    let bg_removed_by_logo = s.remove_bg && try_logo && near_white_border;
+    if s.remove_bg && s.mode != UiMode::Bw && !bg_removed_by_logo {
         if bg::remove_edge_background(&mut data, width, height, s.tol) {
             transparent = true;
         }
@@ -274,16 +283,29 @@ pub fn trace_rgba(
     }
 
     let raster = Raster::new(width, height, data).map_err(format_trace_error)?;
-
-    // Try crisp Flat Logo pipeline first on low-color opaque art;
-    // transparently fall back to Color mode if the image has gradients/photo tones.
-    let try_logo = s.mode == UiMode::Color && s.colors <= 8 && !s.remove_bg;
     let params = to_trace_params(s, try_logo);
     let result = match trace_within(&raster, &params, MAX_ANCHORS) {
-        Ok(res) => res,
+        Ok(res) => {
+            if bg_removed_by_logo {
+                transparent = true;
+            }
+            res
+        }
         Err(TraceError::NotFlat { .. }) if try_logo => {
+            // Fall back to Color mode (applying edge flood-fill if the caller asked to drop bg).
+            let mut fallback_data = raster.rgba;
+            if bg_removed_by_logo {
+                if bg::remove_edge_background(&mut fallback_data, width, height, s.tol) {
+                    transparent = true;
+                }
+                let (still_opaque, _) = bg::alpha_summary(&fallback_data);
+                if !still_opaque {
+                    return Err("Semua piksel terhapus sebagai latar. Turunkan nilai toleransi latar.".to_string());
+                }
+            }
+            let fallback_raster = Raster::new(width, height, fallback_data).map_err(format_trace_error)?;
             let fallback = to_trace_params(s, false);
-            trace_within(&raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
+            trace_within(&fallback_raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
         }
         Err(err) => return Err(format_trace_error(err)),
     };
@@ -392,6 +414,31 @@ mod tests {
             let out = trace_rgba(&rgba, 80, 80, s).unwrap();
             assert!(out.svg.starts_with("<svg"));
             assert!(out.svg.ends_with("</svg>"));
+        }
+    }
+
+    #[test]
+    fn bw_cutout_keeps_inner_holes_transparent() {
+        // Black square with a white inner hole on a white background (anti-aliased edge).
+        let (w, h) = (128u32, 128u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let in_outer = (20..108).contains(&x) && (20..108).contains(&y);
+                let in_inner = (48..80).contains(&x) && (48..80).contains(&y);
+                let v = if in_outer && !in_inner { 0u8 } else { 255u8 };
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = v;
+                rgba[i + 1] = v;
+                rgba[i + 2] = v;
+                rgba[i + 3] = 255;
+            }
+        }
+        for preset in [Preset::Lineart, Preset::Logo] {
+            let out = trace_rgba(&rgba, w, h, preset.settings()).unwrap();
+            assert_eq!(out.colors, 1, "{preset:?} should have 1 color, got {}", out.colors);
+            assert!(out.transparent, "{preset:?} should mark output transparent");
+            assert!(!out.svg.contains("#ffffff"), "{preset:?} must not emit opaque white cutout");
         }
     }
 
