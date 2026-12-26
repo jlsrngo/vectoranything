@@ -60,8 +60,8 @@ fn malformed_masks_and_nonfinite_options_are_refused() {
 #[test]
 fn stadium_and_l_keep_long_center_runs() {
     let stadium = mask(140, 50, |x, y| {
-        let p = craft_geom::Point::new(x as f64, y as f64);
-        p.distance(craft_geom::Point::new((x as f64).clamp(25.0, 115.0), 25.0)) < 12.0
+        let p = geom::Point::new(x as f64, y as f64);
+        p.distance(geom::Point::new((x as f64).clamp(25.0, 115.0), 25.0)) < 12.0
     });
     let lines = mask_centerlines(&stadium, 140, 50, 0.5, 0.0).unwrap();
     assert!(lines.iter().any(|line| line.path.bounds().unwrap().width() > 70.0));
@@ -107,7 +107,7 @@ fn component_whose_branches_are_all_pruned_is_refused() {
 }
 
 /// Samples of the flattened centerlines, at most half a pixel apart within each subpath.
-fn centerline_points(lines: &[super::CenterlineBranch]) -> Vec<craft_geom::Point> {
+fn centerline_points(lines: &[super::CenterlineBranch]) -> Vec<geom::Point> {
     let mut points = vec![];
     for line in lines {
         let (mut start, mut previous) = (kurbo::Point::ORIGIN, kurbo::Point::ORIGIN);
@@ -273,7 +273,7 @@ fn a_single_true_poll_while_measuring_to_the_outline_is_reported_as_cancellation
 fn a_path_beside_its_shape_reaches_across_to_it_or_is_refused() {
     let shape = mask(120, 60, |x, y| (10..110).contains(&x) && (22..38).contains(&y));
     let mut lines = [straight_branch(18.0, 102.0, 16.0)];
-    lines[0].path.transform(craft_geom::Affine::translate((0.0, -9.75)));
+    lines[0].path.transform(geom::Affine::translate((0.0, -9.75)));
     super::follow_outline(&mut lines, &shape, 120, || false).unwrap();
     let half = lines[0].width * 0.5;
     let middle = lines[0].sides.iter().find(|s| s.0 > 0.5).unwrap();
@@ -281,7 +281,7 @@ fn a_path_beside_its_shape_reaches_across_to_it_or_is_refused() {
     assert_eq!(near, 0.0);
     assert!((far - 17.75).abs() < 0.1, "the far side is {far} pixels away");
 
-    lines[0].path.transform(craft_geom::Affine::translate((0.0, -0.5)));
+    lines[0].path.transform(geom::Affine::translate((0.0, -0.5)));
     let error = super::follow_outline(&mut lines, &shape, 120, || false).unwrap_err().to_string();
     assert!(error.contains("leaves the shape"), "{error}");
 }
@@ -293,9 +293,9 @@ fn the_loose_fit_check_detects_when_a_path_strays_from_ink() {
     let mut ink = super::source::Ink::new(&shape, 120, &mut never);
     let mut line = straight_branch(18.0, 102.0, 16.0);
     assert!(!super::outline::leaves_ink(&mut ink, &line).unwrap());
-    line.path.transform(craft_geom::Affine::translate((0.0, -9.375)));
+    line.path.transform(geom::Affine::translate((0.0, -9.375)));
     assert!(!super::outline::leaves_ink(&mut ink, &line).unwrap());
-    line.path.transform(craft_geom::Affine::translate((0.0, -0.25)));
+    line.path.transform(geom::Affine::translate((0.0, -0.25)));
     assert!(super::outline::leaves_ink(&mut ink, &line).unwrap());
 }
 
@@ -312,7 +312,7 @@ fn the_loose_fit_check_detects_a_path_past_the_end_of_a_bar() {
 fn a_retry_fits_the_samples_before_smoothing() {
     use super::source::{self, Geometry, Ink, Sample};
     use crate::logo::Style;
-    use craft_geom::Point;
+    use geom::Point;
 
     let shape = mask(48, 48, |x, y| y == 32 && (8..=32).contains(&x) || x == 32 && (8..32).contains(&y));
     let mut never = || false;
@@ -342,7 +342,7 @@ fn a_short_run_deep_inside_a_shape_still_reaches_its_outline() {
     let mut never = || false;
     let mut ink = Ink::new(&shape, 120, &mut never);
     // Two samples a pixel apart, with a disc much smaller than the way out.
-    let samples = [20.5, 21.5].map(|x| Sample { p: craft_geom::Point::new(x, 30.0), diameter: 8.0 }).to_vec();
+    let samples = [20.5, 21.5].map(|x| Sample { p: geom::Point::new(x, 30.0), diameter: 8.0 }).to_vec();
     let mut geometry =
         Geometry { samples, straight: vec![], square_ends: [false; 2], sharp_corner: false, faced: [false; 2], open_ends: [false; 2], seam: None };
     super::outline::extend_free_ends(&mut ink, &mut geometry, [true; 2]).unwrap();
@@ -354,7 +354,7 @@ fn a_short_run_deep_inside_a_shape_still_reaches_its_outline() {
 #[test]
 fn a_free_end_reaches_a_point_and_still_meets_a_slanted_face_squarely() {
     use super::source::{Geometry, Ink, Sample};
-    use craft_geom::Point;
+    use geom::Point;
 
     let root_three = 3.0_f64.sqrt();
     let tip = Point::new(100.0 + 20.0 * root_three, 40.0);
@@ -390,7 +390,7 @@ fn a_free_end_reaches_a_point_and_still_meets_a_slanted_face_squarely() {
 }
 
 fn straight_branch(start: f64, end: f64, width: f64) -> super::CenterlineBranch {
-    use craft_geom::{PathData, Point, SubPath};
+    use geom::{PathData, Point, SubPath};
 
     super::CenterlineBranch {
         path: PathData::single(SubPath::polyline(&[Point::new(start, 30.0), Point::new(end, 30.0)], false)),
@@ -523,7 +523,7 @@ fn uniform_width_ends_reach_the_faces_of_a_steady_taper() {
 
 #[test]
 fn shortening_an_end_stops_before_a_turn_and_passes_collinear_anchors() {
-    use craft_geom::{Point, SubPath};
+    use geom::{Point, SubPath};
 
     for last in [false, true] {
         let path = |points: [(f64, f64); 3]| {

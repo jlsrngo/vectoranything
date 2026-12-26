@@ -6,7 +6,7 @@
 //! instead: from each point of the fitted path to the outline along the path's own normal,
 //! separately on each side.
 
-use craft_geom::Point;
+use geom::Point;
 use kurbo::{CubicBez, ParamCurve, ParamCurveArclen, ParamCurveDeriv, Vec2};
 
 use super::CenterlineBranch;

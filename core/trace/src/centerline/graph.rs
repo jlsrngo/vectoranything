@@ -17,7 +17,7 @@
 
 use std::collections::BTreeSet;
 
-use craft_geom::Point;
+use geom::Point;
 use kurbo::Vec2;
 
 use super::Grid;
