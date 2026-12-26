@@ -49,9 +49,10 @@ enum Backdrop {
 enum AiEnhanceMode {
     Auto,
     Off,
+    SpanArt,
+    SpanPhoto,
     RestoreLogo,
-    Denoise,
-    SharpenArt,
+    Custom,
 }
 
 impl AiEnhanceMode {
@@ -59,11 +60,23 @@ impl AiEnhanceMode {
         match self {
             AiEnhanceMode::Auto => "Auto",
             AiEnhanceMode::Off => "Mati",
-            AiEnhanceMode::RestoreLogo => "Logo",
-            AiEnhanceMode::Denoise => "Noise",
-            AiEnhanceMode::SharpenArt => "Tajam",
+            AiEnhanceMode::SpanArt => "SPAN Art",
+            AiEnhanceMode::SpanPhoto => "SPAN Foto",
+            AiEnhanceMode::RestoreLogo => "Logo 1×",
+            AiEnhanceMode::Custom => "Kustom",
         }
     }
+}
+
+struct AiCache {
+    source_seq: u64,
+    mode: AiEnhanceMode,
+    custom_model: Option<PathBuf>,
+    remove_bg: bool,
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    info: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +120,9 @@ pub struct VectorAnythingApp {
     ai_mode: AiEnhanceMode,
     ai_remove_bg: bool,
     ai_models_ready: usize,
+    ai_models_total: usize,
+    ai_custom_model: Option<PathBuf>,
+    ai_last_info: Option<String>,
     view: ViewMode,
     backdrop: Backdrop,
     compare_pos: f32,
@@ -118,7 +134,7 @@ pub struct VectorAnythingApp {
     trace_error: Option<String>,
     trace_seq: u64,
     source_seq: u64,
-    ai_cache: Option<(u64, AiEnhanceMode, bool, Vec<u8>, u32, u32)>,
+    ai_cache: Option<AiCache>,
     copied_svg: bool,
     copy_seq: u64,
     sample_previews: Vec<(SampleKind, Arc<RenderImage>)>,
@@ -147,7 +163,7 @@ impl VectorAnythingApp {
         let color_slider = cx.new(|_| {
             SliderState::new()
                 .min(2.0)
-                .max(24.0)
+                .max(64.0)
                 .step(1.0)
                 .default_value(initial.colors as f32)
         });
@@ -212,6 +228,8 @@ impl VectorAnythingApp {
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let (ai_models_ready, ai_models_total) = count_ai_models();
+        let ai_custom_model = first_custom_ai_model();
 
         Self {
             tracer,
@@ -221,7 +239,10 @@ impl VectorAnythingApp {
             settings: initial,
             ai_mode: AiEnhanceMode::Auto,
             ai_remove_bg: false,
-            ai_models_ready: count_ai_models(),
+            ai_models_ready,
+            ai_models_total,
+            ai_custom_model,
+            ai_last_info: None,
             view: ViewMode::Vector,
             backdrop: Backdrop::Checker,
             compare_pos: 0.5,
@@ -329,7 +350,29 @@ impl VectorAnythingApp {
         cx.notify();
     }
 
+    fn toggle_gradients(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.settings.gradients = checked;
+        self.preset = None;
+        if self.source.is_some() {
+            self.schedule_trace(30, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_centerline(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.settings.centerline = checked;
+        self.preset = None;
+        if self.source.is_some() {
+            self.schedule_trace(30, cx);
+        }
+        cx.notify();
+    }
+
     fn set_ai_mode(&mut self, mode: AiEnhanceMode, cx: &mut Context<Self>) {
+        if mode == AiEnhanceMode::Custom && self.ai_custom_model.is_none() {
+            self.open_custom_model_dialog(cx);
+            return;
+        }
         if self.ai_mode == mode {
             return;
         }
@@ -338,6 +381,50 @@ impl VectorAnythingApp {
             self.schedule_trace(20, cx);
         }
         cx.notify();
+    }
+
+    fn open_custom_model_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Pilih file model ONNX kustom (.onnx)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(first) = paths.into_iter().next() {
+                    let _ = this.update(cx, |app, cx| {
+                        let is_onnx = first
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
+                        if !is_onnx {
+                            app.push_toast(
+                                "Pilih file berformat .onnx (mis. SPAN 2× / Real-ESRGAN / custom).",
+                                ToastKind::Error,
+                                3800,
+                                cx,
+                            );
+                            return;
+                        }
+                        let name = first
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("model.onnx")
+                            .to_string();
+                        app.ai_custom_model = Some(first);
+                        app.ai_mode = AiEnhanceMode::Custom;
+                        app.ai_cache = None;
+                        app.push_toast(format!("Model kustom dimuat: {name}"), ToastKind::Ok, 2600, cx);
+                        if app.source.is_some() {
+                            app.schedule_trace(20, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn toggle_ai_remove_bg(&mut self, checked: bool, cx: &mut Context<Self>) {
@@ -351,7 +438,7 @@ impl VectorAnythingApp {
     fn apply_slider(&mut self, field: SliderField, value: f32, release: bool, cx: &mut Context<Self>) {
         let v = value.round() as u32;
         match field {
-            SliderField::Colors => self.settings.colors = v.clamp(2, 24),
+            SliderField::Colors => self.settings.colors = v.clamp(2, 64),
             SliderField::Threshold => self.settings.threshold = v.clamp(15, 85),
             SliderField::Detail => self.settings.detail = v.clamp(10, 100),
             SliderField::Smoothing => self.settings.smoothing = v.clamp(0, 100),
@@ -522,6 +609,7 @@ impl VectorAnythingApp {
     fn activate_source(&mut self, src: LoadedSource, cx: &mut Context<Self>) {
         self.source_seq += 1;
         self.ai_cache = None;
+        self.ai_last_info = None;
         self.source = Some(src);
         self.result = None;
         self.trace_error = None;
@@ -540,6 +628,7 @@ impl VectorAnythingApp {
         self.trace_seq += 1;
         self.source_seq += 1;
         self.ai_cache = None;
+        self.ai_last_info = None;
         self.source = None;
         self.result = None;
         self.trace_error = None;
@@ -616,15 +705,22 @@ impl VectorAnythingApp {
         let settings = self.settings;
         let ai_mode = self.ai_mode;
         let ai_remove_bg = self.ai_remove_bg;
-        let cached_ai = if ai_mode != AiEnhanceMode::Off || ai_remove_bg {
+        let custom_model = self.ai_custom_model.clone();
+        let wants_ai = ai_mode != AiEnhanceMode::Off || ai_remove_bg;
+        let cached_ai = if wants_ai {
             self.ai_cache
                 .as_ref()
-                .filter(|(s, m, rb, _, _, _)| *s == source_seq && *m == ai_mode && *rb == ai_remove_bg)
-                .map(|(_, _, _, r, w, h)| (r.clone(), *w, *h))
+                .filter(|c| {
+                    c.source_seq == source_seq
+                        && c.mode == ai_mode
+                        && c.remove_bg == ai_remove_bg
+                        && (ai_mode != AiEnhanceMode::Custom || c.custom_model == custom_model)
+                })
+                .map(|c| (c.rgba.clone(), c.width, c.height, c.info.clone()))
         } else {
             None
         };
-        self.tracing_ai = cached_ai.is_none() && (ai_mode != AiEnhanceMode::Off || ai_remove_bg);
+        self.tracing_ai = cached_ai.is_none() && wants_ai;
         let tracer = self.tracer.clone();
         let export_base = src.export_base.clone();
         let raw_bytes = src.raw_bytes.clone();
@@ -641,25 +737,33 @@ impl VectorAnythingApp {
                     .timer(Duration::from_millis(delay_ms))
                     .await;
             }
+            let custom_model_bg = custom_model.clone();
             let bg_result = cx
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
-                    let (rgba, w, h, new_cache) = if let Some((r, cw, ch)) = cached_ai {
-                        (r, cw, ch, None)
+                    let (rgba, w, h, new_cache, ai_info) = if let Some((r, cw, ch, info)) = cached_ai {
+                        let (fr, fw, fh) = fit_rgba_to_detail(r, cw, ch, settings.detail, info.is_none())?;
+                        (fr, fw, fh, None, info)
+                    } else if wants_ai {
+                        // Decode native full-resolution pixels first so AI sees real edges/JPEG blocks
+                        // without prior CatmullRom blur or premature downscaling.
+                        let (raw_rgba, nw, nh) = decode_source_rgba(&raw_bytes, src_fmt, svg_rgba)?;
+                        let (er, ew, eh, info) = apply_ai_enhance(
+                            raw_rgba,
+                            nw,
+                            nh,
+                            ai_mode,
+                            custom_model_bg.as_deref(),
+                            ai_remove_bg,
+                        )?;
+                        let cache = Some((er.clone(), ew, eh, info.clone()));
+                        let (fr, fw, fh) = fit_rgba_to_detail(er, ew, eh, settings.detail, info.is_none())?;
+                        (fr, fw, fh, cache, info)
                     } else {
-                        let (mut rgba, mut w, mut h) =
+                        let (rgba, w, h) =
                             prepare_pixels(&raw_bytes, src_w, src_h, src_fmt, svg_rgba, settings.detail)?;
-                        let cache = if ai_mode != AiEnhanceMode::Off || ai_remove_bg {
-                            let (er, ew, eh) = apply_ai_enhance(rgba, w, h, ai_mode, ai_remove_bg, settings.detail)?;
-                            rgba = er;
-                            w = ew;
-                            h = eh;
-                            Some((rgba.clone(), w, h))
-                        } else {
-                            None
-                        };
-                        (rgba, w, h, cache)
+                        (rgba, w, h, None, None)
                     };
                     let output = tracer.trace(&rgba, w, h, settings)?;
                     let rendered =
@@ -667,12 +771,16 @@ impl VectorAnythingApp {
                             .to_image_data(renderer)
                             .map_err(|_| "Hasil SVG tidak bisa dirender.".to_string())?;
                     let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
-                    Ok::<(TraceOutput, Arc<RenderImage>, u64, Option<(Vec<u8>, u32, u32)>), String>((
-                        output,
-                        rendered,
-                        elapsed_ms,
-                        new_cache,
-                    ))
+                    Ok::<
+                        (
+                            TraceOutput,
+                            Arc<RenderImage>,
+                            u64,
+                            Option<(Vec<u8>, u32, u32, Option<String>)>,
+                            Option<String>,
+                        ),
+                        String,
+                    >((output, rendered, elapsed_ms, new_cache, ai_info))
                 })
                 .await;
 
@@ -683,10 +791,20 @@ impl VectorAnythingApp {
                 app.tracing = false;
                 app.tracing_ai = false;
                 match bg_result {
-                    Ok((output, image, elapsed_ms, new_cache)) => {
-                        if let Some((r, cw, ch)) = new_cache {
-                            app.ai_cache = Some((source_seq, ai_mode, ai_remove_bg, r, cw, ch));
+                    Ok((output, image, elapsed_ms, new_cache, ai_info)) => {
+                        if let Some((r, cw, ch, info)) = new_cache {
+                            app.ai_cache = Some(AiCache {
+                                source_seq,
+                                mode: ai_mode,
+                                custom_model: custom_model.clone(),
+                                remove_bg: ai_remove_bg,
+                                rgba: r,
+                                width: cw,
+                                height: ch,
+                                info,
+                            });
                         }
+                        app.ai_last_info = ai_info;
                         app.trace_error = None;
                         app.result = Some(TraceResultState {
                             output,
@@ -1682,6 +1800,86 @@ impl VectorAnythingApp {
                                 s.smoothing.to_string(),
                                 &self.smooth_slider,
                             ))
+                            // Gradient detection toggle (Color & Grayscale)
+                            .when(!is_bw, |d| {
+                                d.child(
+                                    div()
+                                        .pt(px(2.))
+                                        .flex()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap(px(12.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(theme::ink())
+                                                        .child("Deteksi gradasi"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .line_height(px(15.))
+                                                        .text_color(theme::muted())
+                                                        .child("Jaga transisi warna halus sebagai gradasi SVG."),
+                                                ),
+                                        )
+                                        .child(
+                                            Switch::new("grad-toggle")
+                                                .checked(s.gradients)
+                                                .accessibility_label("Deteksi gradasi")
+                                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                                    this.toggle_gradients(*checked, cx)
+                                                })),
+                                        ),
+                                )
+                            })
+                            // Centerline stroke toggle (B&W / Line art)
+                            .when(is_bw, |d| {
+                                d.child(
+                                    div()
+                                        .pt(px(2.))
+                                        .flex()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap(px(12.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(theme::ink())
+                                                        .child("Garis tengah (Stroke)"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .line_height(px(15.))
+                                                        .text_color(theme::muted())
+                                                        .child("Ubah garis tipis menjadi path stroke tunggal siap edit."),
+                                                ),
+                                        )
+                                        .child(
+                                            Switch::new("centerline-toggle")
+                                                .checked(s.centerline)
+                                                .accessibility_label("Garis tengah")
+                                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                                    this.toggle_centerline(*checked, cx)
+                                                })),
+                                        ),
+                                )
+                            })
                             // Remove background toggle
                             .child(
                                 div()
@@ -1752,12 +1950,12 @@ impl VectorAnythingApp {
                                                 div()
                                                     .text_size(px(10.))
                                                     .font_features(theme::tabular_nums())
-                                                    .text_color(if self.ai_models_ready > 0 {
+                                                    .text_color(if self.ai_models_ready > 0 || self.ai_custom_model.is_some() {
                                                         theme::status_green()
                                                     } else {
                                                         theme::orange()
                                                     })
-                                                    .child(format!("{}/3 model", self.ai_models_ready)),
+                                                    .child(format!("{}/{} model", self.ai_models_ready, self.ai_models_total)),
                                             ),
                                     )
                                     .child(
@@ -1768,34 +1966,69 @@ impl VectorAnythingApp {
                                             .border_1()
                                             .border_color(theme::line())
                                             .flex()
+                                            .flex_col()
                                             .gap(px(3.))
-                                            .children(
-                                                [
-                                                    AiEnhanceMode::Auto,
-                                                    AiEnhanceMode::Off,
-                                                    AiEnhanceMode::RestoreLogo,
-                                                    AiEnhanceMode::Denoise,
-                                                    AiEnhanceMode::SharpenArt,
-                                                ]
-                                                .into_iter()
-                                                    .map(|m| {
-                                                        let active = self.ai_mode == m;
-                                                        div()
-                                                            .id(ElementId::Name(format!("ai-{}", m.label()).into()))
-                                                            .cursor_pointer()
-                                                            .flex_1()
-                                                            .py(px(6.))
-                                                            .rounded(px(8.))
-                                                            .bg(if active { theme::ink() } else { rgba(0x00000000) })
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .text_size(px(10.5))
-                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                            .text_color(if active { theme::paper() } else { theme::muted() })
-                                                            .on_click(cx.listener(move |this, _, _, cx| this.set_ai_mode(m, cx)))
-                                                            .child(m.label())
-                                                    }),
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(3.))
+                                                    .children(
+                                                        [
+                                                            AiEnhanceMode::Auto,
+                                                            AiEnhanceMode::Off,
+                                                            AiEnhanceMode::SpanArt,
+                                                        ]
+                                                        .into_iter()
+                                                        .map(|m| {
+                                                            let active = self.ai_mode == m;
+                                                            div()
+                                                                .id(ElementId::Name(format!("ai-{}", m.label()).into()))
+                                                                .cursor_pointer()
+                                                                .flex_1()
+                                                                .py(px(6.))
+                                                                .rounded(px(8.))
+                                                                .bg(if active { theme::ink() } else { rgba(0x00000000) })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(10.5))
+                                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                .text_color(if active { theme::paper() } else { theme::muted() })
+                                                                .on_click(cx.listener(move |this, _, _, cx| this.set_ai_mode(m, cx)))
+                                                                .child(m.label())
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(3.))
+                                                    .children(
+                                                        [
+                                                            AiEnhanceMode::SpanPhoto,
+                                                            AiEnhanceMode::RestoreLogo,
+                                                            AiEnhanceMode::Custom,
+                                                        ]
+                                                        .into_iter()
+                                                        .map(|m| {
+                                                            let active = self.ai_mode == m;
+                                                            div()
+                                                                .id(ElementId::Name(format!("ai-{}", m.label()).into()))
+                                                                .cursor_pointer()
+                                                                .flex_1()
+                                                                .py(px(6.))
+                                                                .rounded(px(8.))
+                                                                .bg(if active { theme::ink() } else { rgba(0x00000000) })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(10.5))
+                                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                .text_color(if active { theme::paper() } else { theme::muted() })
+                                                                .on_click(cx.listener(move |this, _, _, cx| this.set_ai_mode(m, cx)))
+                                                                .child(m.label())
+                                                        }),
+                                                    ),
                                             ),
                                     )
                                     .child(
@@ -1804,11 +2037,53 @@ impl VectorAnythingApp {
                                             .line_height(px(14.5))
                                             .text_color(theme::muted())
                                             .child(match self.ai_mode {
-                                                AiEnhanceMode::Auto => "Aktif otomatis hanya untuk gambar kecil/pecah.",
-                                                AiEnhanceMode::Off => "Lewati AI untuk gambar yang sudah tajam.",
-                                                AiEnhanceMode::RestoreLogo => "Logolabs restorer: pulihkan logo/flat-art dari JPEG/blur (76 MB, 1×).",
-                                                AiEnhanceMode::Denoise => "Real-ESRGAN wdn-x4v3: bersihkan noise & artefak JPEG (4.9 MB, 4×).",
-                                                AiEnhanceMode::SharpenArt => "Real-ESRGAN anime_6B: rapikan tepi logo/ilustrasi kecil (8.6 MB, 4×).",
+                                                AiEnhanceMode::Auto => "Pilih otomatis SPAN 2× / Restorer hanya untuk gambar kecil, buram, atau ber-JPEG.".to_string(),
+                                                AiEnhanceMode::Off => "Lewati AI untuk gambar yang sudah tajam.".to_string(),
+                                                AiEnhanceMode::SpanArt => "SPAN 2× (2x_ModernSpanimationV1, ~2–4 MB): tajamkan tepi logo & ilustrasi flat tanpa halo.".to_string(),
+                                                AiEnhanceMode::SpanPhoto => "SPAN 2× (2x_NomosUni_span_multijpg, ~2–4 MB): bersihkan artefak JPEG & noise umum.".to_string(),
+                                                AiEnhanceMode::RestoreLogo => "Logolabs restorer 1× (restorer.onnx, FP16/FP32): pulihkan logo/flat-art pada resolusi asli.".to_string(),
+                                                AiEnhanceMode::Custom => match &self.ai_custom_model {
+                                                    Some(p) => format!(
+                                                        "Model kustom: {} (FP16/FP32, skala otomatis).",
+                                                        p.file_name().and_then(|n| n.to_str()).unwrap_or("custom.onnx")
+                                                    ),
+                                                    None => "Pilih file .onnx kustom (SPAN / Compact / Real-ESRGAN / custom).".to_string(),
+                                                },
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .id("ai-pick-custom")
+                                                    .cursor_pointer()
+                                                    .px(px(9.))
+                                                    .py(px(5.))
+                                                    .rounded(px(8.))
+                                                    .bg(theme::paper_2())
+                                                    .border_1()
+                                                    .border_color(theme::line())
+                                                    .hover(|st| st.bg(theme::paper_3()))
+                                                    .text_size(px(10.))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::ink())
+                                                    .on_click(cx.listener(|this, _, _, cx| this.open_custom_model_dialog(cx)))
+                                                    .child("Pilih model .onnx…"),
+                                            )
+                                            .when_some(self.ai_last_info.clone(), |d, info| {
+                                                d.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .truncate()
+                                                        .text_right()
+                                                        .text_size(px(9.5))
+                                                        .text_color(theme::status_green())
+                                                        .child(info),
+                                                )
                                             }),
                                     )
                                     .child(
@@ -1829,14 +2104,14 @@ impl VectorAnythingApp {
                                                             .text_size(px(11.5))
                                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                             .text_color(theme::ink())
-                                                            .child("Hapus latar AI (u2netp)"),
+                                                            .child("Hapus latar AI (BiRefNet / ISNet / u2netp)"),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_size(px(10.))
                                                             .line_height(px(14.))
                                                             .text_color(theme::muted())
-                                                            .child("Pisahkan objek utama dari latar foto kompleks."),
+                                                            .child("Pisahkan objek utama dari latar foto kompleks dengan dekontaminasi tepi."),
                                                     ),
                                             )
                                             .child(
@@ -2858,52 +3133,119 @@ fn extract_rgba_from_render_image(img: &Arc<RenderImage>) -> Option<(Vec<u8>, u3
     Some((rgba, w, h))
 }
 
+fn decode_source_rgba(
+    raw_bytes: &[u8],
+    format: ImageFormat,
+    svg_rgba: Option<(Vec<u8>, u32, u32)>,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if matches!(format, ImageFormat::Svg) {
+        return svg_rgba.ok_or_else(|| "Gambar SVG gagal dibaca.".to_string());
+    }
+    let decoded = image::load_from_memory(raw_bytes)
+        .map_err(|_| "Gambar tidak bisa diproses. Coba file lain.".to_string())?;
+    let w = decoded.width();
+    let h = decoded.height();
+    if w == 0 || h == 0 {
+        return Err("Dimensi gambar tidak valid.".into());
+    }
+    Ok((decoded.into_rgba8().into_raw(), w, h))
+}
+
+fn fit_rgba_to_detail(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    detail: u32,
+    upscale_small: bool,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let (mut tw, mut th) = target_dimensions(w, h, detail);
+    if tw == 0 || th == 0 {
+        return Err("Dimensi gambar tidak valid.".into());
+    }
+    // When AI already enhanced the image cleanly, avoid blurring it back with CatmullRom upscaling;
+    // only downscale if the AI output exceeds the target budget for the chosen detail level.
+    if !upscale_small && tw > w && th > h {
+        tw = w;
+        th = h;
+    }
+    if w == tw && h == th {
+        return Ok((rgba, w, h));
+    }
+    let buf = image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "Data piksel tidak valid.".to_string())?;
+    let resized = image::imageops::resize(&buf, tw, th, FilterType::CatmullRom);
+    Ok((resized.into_raw(), tw, th))
+}
+
 fn prepare_pixels(
     raw_bytes: &[u8],
-    src_w: u32,
-    src_h: u32,
+    _src_w: u32,
+    _src_h: u32,
     format: ImageFormat,
     svg_rgba: Option<(Vec<u8>, u32, u32)>,
     detail: u32,
 ) -> Result<(Vec<u8>, u32, u32), String> {
-    let (tw, th) = target_dimensions(src_w, src_h, detail);
-    if tw == 0 || th == 0 {
-        return Err("Dimensi gambar tidak valid.".into());
-    }
-    if matches!(format, ImageFormat::Svg) {
-        let (rgba, w, h) = svg_rgba.ok_or_else(|| "Gambar SVG gagal dibaca.".to_string())?;
-        if w == tw && h == th {
-            return Ok((rgba, w, h));
-        }
-        let buf = image::RgbaImage::from_raw(w, h, rgba)
-            .ok_or_else(|| "Data piksel SVG tidak valid.".to_string())?;
-        let resized = image::imageops::resize(&buf, tw, th, FilterType::CatmullRom);
-        return Ok((resized.into_raw(), tw, th));
-    }
-    let decoded = image::load_from_memory(raw_bytes)
-        .map_err(|_| "Gambar tidak bisa diproses. Coba file lain.".to_string())?;
-    let resized = if decoded.width() == tw && decoded.height() == th {
-        decoded.into_rgba8()
-    } else {
-        decoded
-            .resize_exact(tw, th, FilterType::CatmullRom)
-            .into_rgba8()
-    };
-    Ok((resized.into_raw(), tw, th))
+    let (rgba, w, h) = decode_source_rgba(raw_bytes, format, svg_rgba)?;
+    fit_rgba_to_detail(rgba, w, h, detail, true)
 }
 
 #[cfg(feature = "enhance")]
-fn count_ai_models() -> usize {
-    enhance::Enhancer::default()
-        .statuses()
-        .into_iter()
-        .filter(|s| s.available)
-        .count()
+fn count_ai_models() -> (usize, usize) {
+    let statuses = enhance::Enhancer::default().statuses();
+    let total = statuses.len();
+    let ready = statuses.into_iter().filter(|s| s.available).count();
+    (ready, total)
 }
 
 #[cfg(not(feature = "enhance"))]
-fn count_ai_models() -> usize {
-    0
+fn count_ai_models() -> (usize, usize) {
+    (0, 4)
+}
+
+#[cfg(feature = "enhance")]
+fn first_custom_ai_model() -> Option<PathBuf> {
+    enhance::Enhancer::default().custom_models().into_iter().next()
+}
+
+#[cfg(not(feature = "enhance"))]
+fn first_custom_ai_model() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(feature = "enhance")]
+fn max_input_side_for_path(model_path: &Path, default_scale: u32) -> u32 {
+    let lower = model_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if lower.contains("x4") || lower.contains("4x") {
+        384
+    } else if lower.contains("1x") || lower.contains("restorer") {
+        1280
+    } else if lower.contains("2x") || lower.contains("x2") {
+        768
+    } else {
+        match default_scale {
+            1 => 1280,
+            2 => 768,
+            _ => 384,
+        }
+    }
+}
+
+#[cfg(feature = "enhance")]
+fn cap_rgba_max_side(rgba: Vec<u8>, w: u32, h: u32, max_side: u32) -> Result<(Vec<u8>, u32, u32), String> {
+    if w.max(h) <= max_side {
+        return Ok((rgba, w, h));
+    }
+    let scale = max_side as f64 / w.max(h) as f64;
+    let nw = (w as f64 * scale).round().max(1.0) as u32;
+    let nh = (h as f64 * scale).round().max(1.0) as u32;
+    let buf = image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "Data piksel tidak valid.".to_string())?;
+    let resized = image::imageops::resize(&buf, nw, nh, FilterType::CatmullRom);
+    Ok((resized.into_raw(), nw, nh))
 }
 
 #[cfg(feature = "enhance")]
@@ -2912,58 +3254,69 @@ fn apply_ai_enhance(
     mut w: u32,
     mut h: u32,
     mode: AiEnhanceMode,
+    custom_model: Option<&Path>,
     remove_bg: bool,
-    _detail: u32,
-) -> Result<(Vec<u8>, u32, u32), String> {
-    use enhance::{Enhancer, ModelKind, recommend_model};
+) -> Result<(Vec<u8>, u32, u32, Option<String>), String> {
+    use enhance::{Enhancer, ModelKind};
 
     let enhancer = Enhancer::default();
-    let is_auto = mode == AiEnhanceMode::Auto;
-    let kind = match mode {
-        AiEnhanceMode::Auto => recommend_model(&rgba, w, h),
-        AiEnhanceMode::Off => None,
-        AiEnhanceMode::RestoreLogo => Some(ModelKind::RestoreLogo),
-        AiEnhanceMode::Denoise => Some(ModelKind::Denoise),
-        AiEnhanceMode::SharpenArt => Some(ModelKind::SharpenArt),
-    };
-    if let Some(k) = kind {
-        // In Auto mode, silently fall back to pure Rust tracer when model file isn't installed.
-        if is_auto && !enhancer.model_path(k).is_file() {
-            // fall through to optional remove_bg
-        } else {
-            // Single-tile caps keep CPU/iGPU inference responsive (1.3s Denoise, ~3.5s SharpenArt, ~5s RestoreLogo).
-            let max_sr_side: u32 = match k {
-                ModelKind::RestoreLogo => 256,
-                ModelKind::SharpenArt => 192,
-                _ => 256,
-            };
-            if w.max(h) > max_sr_side {
-                let scale = max_sr_side as f64 / w.max(h) as f64;
-                let nw = (w as f64 * scale).round().max(1.0) as u32;
-                let nh = (h as f64 * scale).round().max(1.0) as u32;
-                let buf = image::RgbaImage::from_raw(w, h, rgba)
-                    .ok_or_else(|| "Data piksel tidak valid.".to_string())?;
-                rgba = image::imageops::resize(&buf, nw, nh, FilterType::CatmullRom).into_raw();
-                w = nw;
-                h = nh;
-            }
+    let mut active_parts: Vec<String> = Vec::new();
+
+    match mode {
+        AiEnhanceMode::Off => {}
+        AiEnhanceMode::Custom => {
+            let path = custom_model.ok_or_else(|| {
+                "Belum ada model .onnx kustom yang dipilih. Klik 'Pilih model .onnx…'.".to_string()
+            })?;
+            let max_side = max_input_side_for_path(path, 2);
+            (rgba, w, h) = cap_rgba_max_side(rgba, w, h, max_side)?;
             let res = enhancer
-                .enhance_rgba(&rgba, w, h, k)
+                .enhance_rgba_from_path(&rgba, w, h, path, false)
                 .map_err(|e| e.to_string())?;
+            active_parts.push(format!("{} {}× ({})", res.model_name, res.scale, res.backend));
             rgba = res.rgba;
             w = res.width;
             h = res.height;
         }
+        AiEnhanceMode::Auto | AiEnhanceMode::SpanArt | AiEnhanceMode::SpanPhoto | AiEnhanceMode::RestoreLogo => {
+            let kind = match mode {
+                AiEnhanceMode::Auto => enhancer.pick_auto_model(&rgba, w, h),
+                AiEnhanceMode::SpanArt => Some(ModelKind::SpanArt),
+                AiEnhanceMode::SpanPhoto => Some(ModelKind::SpanPhoto),
+                AiEnhanceMode::RestoreLogo => Some(ModelKind::RestoreLogo),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                let model_path = enhancer.model_path(k);
+                let max_side = max_input_side_for_path(&model_path, k.scale());
+                (rgba, w, h) = cap_rgba_max_side(rgba, w, h, max_side)?;
+                let res = enhancer
+                    .enhance_rgba(&rgba, w, h, k)
+                    .map_err(|e| e.to_string())?;
+                active_parts.push(format!("{} {}× ({})", res.model_name, res.scale, res.backend));
+                rgba = res.rgba;
+                w = res.width;
+                h = res.height;
+            }
+        }
     }
+
     if remove_bg {
         let res = enhancer
             .remove_background_rgba(&rgba, w, h)
             .map_err(|e| e.to_string())?;
+        active_parts.push(format!("BG: {}", res.model_name));
         rgba = res.rgba;
         w = res.width;
         h = res.height;
     }
-    Ok((rgba, w, h))
+
+    let info = if active_parts.is_empty() {
+        None
+    } else {
+        Some(active_parts.join(" + "))
+    };
+    Ok((rgba, w, h, info))
 }
 
 #[cfg(not(feature = "enhance"))]
@@ -2972,11 +3325,11 @@ fn apply_ai_enhance(
     w: u32,
     h: u32,
     mode: AiEnhanceMode,
+    _custom_model: Option<&Path>,
     remove_bg: bool,
-    _detail: u32,
-) -> Result<(Vec<u8>, u32, u32), String> {
+) -> Result<(Vec<u8>, u32, u32, Option<String>), String> {
     if mode == AiEnhanceMode::Auto && !remove_bg {
-        return Ok((rgba, w, h));
+        return Ok((rgba, w, h, None));
     }
     Err("Fitur AI belum diaktifkan pada build ini.".into())
 }
