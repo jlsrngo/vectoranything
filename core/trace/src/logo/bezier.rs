@@ -4,7 +4,7 @@
 //! (Graphics Gems, 1990), written from the description there.
 
 use super::geom::{Cubic, bez};
-use craft_geom::Point;
+use geom::Point;
 use kurbo::{CubicBez, ParamCurveNearest, Vec2};
 
 /// From this depth a run still over the tolerance is cut in the middle, which bounds the recursion

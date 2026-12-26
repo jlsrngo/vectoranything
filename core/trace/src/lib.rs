@@ -1,4 +1,4 @@
-//! VectorCraft Image Trace: raster → vector.
+//! Image Trace: raster → vector.
 //!
 //! A clean-room tracer built from the published ideas behind bitmap tracers (the potrace paper
 //! and classic colour quantisation), not from any existing implementation:
@@ -65,7 +65,7 @@ mod subpixel;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use craft_geom::PathData;
+use geom::PathData;
 use serde::{Deserialize, Serialize};
 
 pub use centerline::{
