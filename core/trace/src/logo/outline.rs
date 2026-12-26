@@ -7,7 +7,7 @@ use super::geom::{
 };
 use super::restore::{RestoreParams, restore_corners};
 use super::sharp::{Sharp, sharpen_corners};
-use craft_geom::Point;
+use geom::Point;
 
 /// How an outline is fitted. Lengths are in (working) pixels.
 #[derive(Clone, Copy, Debug)]
