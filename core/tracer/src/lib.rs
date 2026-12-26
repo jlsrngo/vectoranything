@@ -366,7 +366,7 @@ pub fn trace_rgba(
         params.ignore_white = true;
         params.ignore_background = true;
     }
-    let cleaned_raster = clean_for_trace(&raster, &params);
+    let cleaned_raster = clean_for_trace(&raster, &mut params);
     let active_raster = cleaned_raster.as_ref().unwrap_or(&raster);
     let result = match trace_within(active_raster, &params, MAX_ANCHORS) {
         Ok(res) => {
@@ -383,7 +383,7 @@ pub fn trace_rgba(
                 fallback.ignore_background = true;
                 transparent = true;
             }
-            let cleaned_fb = clean_for_trace(&raster, &fallback);
+            let cleaned_fb = clean_for_trace(&raster, &mut fallback);
             let fb_raster = cleaned_fb.as_ref().unwrap_or(&raster);
             trace_within(fb_raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
         }
@@ -397,23 +397,34 @@ pub fn trace_rgba(
     Ok(svg::serialize(&result, width, height, transparent || (eff.mode == UiMode::Bw && eff.remove_bg)))
 }
 
-/// Runs two passes of original-pixel-guided AA sliver & false-hue cleanup for limited-color
-/// tracing. Preserves smooth gradients when `params.gradients` is enabled by only repainting
-/// pixels whose labels actually changed during cleanup.
-fn clean_for_trace(raster: &Raster, params: &TraceParams) -> Option<Raster> {
+/// Runs dirty-ink charcoal absorption, twin-swatch merging, and two passes of
+/// original-pixel-guided AA sliver & false-hue cleanup for limited-color tracing.
+/// When swatches are merged, locks the surviving clean palette into `params` via
+/// `Palette::DocumentLibrary` so `trace_within` cannot regenerate discarded transition colors.
+fn clean_for_trace(raster: &Raster, params: &mut TraceParams) -> Option<Raster> {
     if params.mode != Mode::Color || params.palette != Palette::Limited || params.colors < 3 {
         return None;
     }
     let (w, h) = (raster.width as usize, raster.height as usize);
     let mut q = trace::quantize(raster, params);
     let initial_labels = q.labels.clone();
+    let merged = cleanup::merge_dirty_ink_and_twin_swatches(&mut q);
     let a1 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
     trace::denoise(&mut q.labels, w, h, params.noise as usize);
     let a2 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
     trace::denoise(&mut q.labels, w, h, params.noise as usize);
 
+    if merged > 0 {
+        let swatches = cleanup::surviving_swatches(&q);
+        if swatches.len() >= 2 {
+            params.palette = Palette::DocumentLibrary;
+            params.colors = swatches.len() as u32;
+            params.swatches = swatches;
+        }
+    }
+
     let flat_interiors = !params.gradients;
-    if !flat_interiors && a1 + a2 == 0 {
+    if !flat_interiors && merged + a1 + a2 == 0 {
         return None;
     }
     let cleaned_rgba =
