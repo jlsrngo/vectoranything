@@ -17,8 +17,8 @@ pub use font_curves::{
 pub use paint::{format_hex, paint_and_weld_at, parse_hex, pick_color_at};
 pub use text_curves::{
     CurveCmd, OcrOutputMode, OcrTextElement, TextCurvePath, append_text_curves_to_svg,
-    append_text_elements_to_svg, render_text_curves_group, render_text_elements_group,
-    sample_ocr_box_colors,
+    append_text_elements_to_svg, nearest_svg_fill_hex, render_text_curves_group,
+    render_text_elements_group, sample_ocr_box_colors,
 };
 
 /// Cleans upscale-introduced bright overshoots, dark fringes, and `A <-> B` edge

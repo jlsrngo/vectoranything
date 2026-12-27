@@ -451,7 +451,8 @@ pub(super) fn apply_ocr_to_svg(
                     FontCategory::Serif => "serif",
                     FontCategory::Sans => "sans-serif",
                     FontCategory::Display => "sans-serif",
-                    FontCategory::Handwriting => "cursive",
+                    FontCategory::Handwriting if prof.is_italic() => "cursive",
+                    FontCategory::Handwriting => "sans-serif",
                     FontCategory::Monospace => "monospace",
                 }
                 .to_string();

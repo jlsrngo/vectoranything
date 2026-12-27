@@ -141,8 +141,8 @@ pub fn render_text_elements_group(elements: &[OcrTextElement]) -> String {
         let baseline_y = el.y + el.height * 0.80;
         let _ = write!(
             inner,
-            r#"<text x="{:.2}" y="{baseline_y:.2}" fill="{fill}" font-family="{esc_fam}" font-size="{:.2}" font-weight="{}" font-style="{}">{esc_text}</text>"#,
-            el.x, el.font_size, el.font_weight, el.font_style
+            r#"<text x="{:.2}" y="{baseline_y:.2}" textLength="{:.2}" lengthAdjust="spacing" fill="{fill}" font-family="{esc_fam}" font-size="{:.2}" font-weight="{}" font-style="{}">{esc_text}</text>"#,
+            el.x, el.width, el.font_size, el.font_weight, el.font_style
         );
     }
     if inner.is_empty() {
@@ -159,10 +159,63 @@ pub fn append_text_curves_to_svg(svg: &str, paths: &[TextCurvePath]) -> String {
     splice_before_svg_end(svg, &group)
 }
 
-/// Injects verified `<g id="Teks">` `<text>` elements directly before `</svg>`.
+/// Injects verified `<g id="Teks">` `<text>` elements directly before `</svg>`,
+/// automatically snapping any `cover_bg_hex` to the nearest existing `fill="#rrggbb"`
+/// inside `svg` so the background patch blends seamlessly into quantized banners.
 pub fn append_text_elements_to_svg(svg: &str, elements: &[OcrTextElement]) -> String {
-    let group = render_text_elements_group(elements);
+    let snapped: Vec<OcrTextElement> = elements
+        .iter()
+        .cloned()
+        .map(|mut el| {
+            if let Some(bg) = el.cover_bg_hex.as_deref() {
+                el.cover_bg_hex = Some(nearest_svg_fill_hex(svg, bg));
+            }
+            el
+        })
+        .collect();
+    let group = render_text_elements_group(&snapped);
     splice_before_svg_end(svg, &group)
+}
+
+/// Finds the closest existing `fill="#rrggbb"` swatch in `svg` to `target_hex`
+/// (within RGB distance <= 45), otherwise returns `target_hex` unchanged.
+pub fn nearest_svg_fill_hex(svg: &str, target_hex: &str) -> String {
+    let Some((tr, tg, tb)) = parse_hex_rgb(target_hex) else {
+        return target_hex.to_string();
+    };
+    let mut best_hex: Option<&str> = None;
+    let mut best_d2 = 45i32 * 45i32;
+    let needle = "fill=\"#";
+    let mut rest = svg;
+    while let Some(idx) = rest.find(needle) {
+        let start = idx + 6; // points at '#'
+        let cand_slice = &rest[start..];
+        if cand_slice.len() >= 7 && cand_slice.as_bytes()[0] == b'#' {
+            let hex = &cand_slice[..7];
+            if let Some((r, g, b)) = parse_hex_rgb(hex) {
+                let dr = r as i32 - tr as i32;
+                let dg = g as i32 - tg as i32;
+                let db = b as i32 - tb as i32;
+                let d2 = dr * dr + dg * dg + db * db;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_hex = Some(hex);
+                }
+            }
+        }
+        rest = &rest[start + 1..];
+    }
+    best_hex.unwrap_or(target_hex).to_string()
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    if hex.len() != 7 || !hex.starts_with('#') {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[1..3], 16).ok()?;
+    let g = u8::from_str_radix(&hex[3..5], 16).ok()?;
+    let b = u8::from_str_radix(&hex[5..7], 16).ok()?;
+    Some((r, g, b))
 }
 
 fn splice_before_svg_end(svg: &str, fragment: &str) -> String {
@@ -340,12 +393,14 @@ mod tests {
             font_style: "normal",
             font_size: 19.0,
         };
-        let base_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"></svg>"#;
+        let base_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><path fill="#f5a65b" d="M0 0"/></svg>"##;
         let out = append_text_elements_to_svg(base_svg, &[el]);
         assert!(out.contains(r#"<g id="Teks">"#));
+        assert!(out.contains(r#"textLength="140.00" lengthAdjust="spacing""#));
         assert!(out.contains(r#"font-weight="bold" font-style="normal""#));
         assert!(out.contains("A &amp; B &lt;PRO&gt;"));
         assert!(out.contains(r##"<rect x="12.00" y="20.00" width="140.00" height="24.00" fill="#f4c48a"/>"##));
+        assert_eq!(nearest_svg_fill_hex(base_svg, "#f0a255"), "#f5a65b");
     }
 
     #[test]
