@@ -394,6 +394,7 @@ pub(crate) fn consolidate_region_palettes(
     w: usize,
     h: usize,
     colors: u32,
+    merge: crate::ColorMerge,
 ) -> usize {
     let n = w * h;
     if n == 0 || flat_rgba.len() != n * 4 || ink_rgba.len() != n * 4 || colors < 3 {
@@ -413,7 +414,7 @@ pub(crate) fn consolidate_region_palettes(
     merge_dirty_ink_and_twin_swatches(&mut q);
     let wall = close_ink_gaps_mask(ink_rgba, w, h, 175.0);
     let before = q.labels.clone();
-    let remapped = consolidate_quantized_regions(&mut q, &wall, w, h, true);
+    let remapped = consolidate_quantized_regions(&mut q, &wall, w, h, true, merge);
     if remapped > 0 {
         for i in 0..n {
             if wall[i] || q.labels[i] == before[i] {
@@ -434,7 +435,12 @@ pub(crate) fn consolidate_region_palettes(
 
 /// Regular single-layer variant of per-region palette consolidation using dark-neutral
 /// pixels inside `q` as region walls.
-pub(crate) fn consolidate_quantized_by_dark_walls(q: &mut Quantized, w: usize, h: usize) -> usize {
+pub(crate) fn consolidate_quantized_by_dark_walls(
+    q: &mut Quantized,
+    w: usize,
+    h: usize,
+    merge: crate::ColorMerge,
+) -> usize {
     let n = w * h;
     if n == 0 || q.labels.len() != n || q.palette.len() < 3 {
         return 0;
@@ -451,7 +457,7 @@ pub(crate) fn consolidate_quantized_by_dark_walls(q: &mut Quantized, w: usize, h
         let c = q.palette[l as usize];
         wall[i] = luma(c) < 52.0 && chroma(c) <= 28;
     }
-    consolidate_quantized_regions(q, &wall, w, h, false)
+    consolidate_quantized_regions(q, &wall, w, h, false, merge)
 }
 
 fn consolidate_quantized_regions(
@@ -460,6 +466,7 @@ fn consolidate_quantized_regions(
     w: usize,
     h: usize,
     allow_tiny_cross_hue: bool,
+    merge: crate::ColorMerge,
 ) -> usize {
     let n = w * h;
     let k = q.palette.len();
@@ -539,6 +546,13 @@ fn consolidate_quantized_regions(
         let mut remap: Vec<usize> = (0..k).collect();
         let mut region_changed = false;
 
+        let (dom_ratio, close_d, close_sh, close_dl, hue_sh, hue_d, hue_dl, hue_deg, tiny_sh, tiny_d, tiny_hd, tiny_deg) =
+            match merge {
+                crate::ColorMerge::Ringan => (240usize, 28.0, 0.18, 18.0, 0.14, 48.0, 26.0, 12.0, 0.10, 36.0, 56.0, 18.0),
+                crate::ColorMerge::Sedang => (185usize, 40.0, 0.30, 28.0, 0.28, 72.0, 40.0, 15.0, 0.14, 48.0, 75.0, 24.0),
+                crate::ColorMerge::Maksimal => (125usize, 52.0, 0.44, 38.0, 0.44, 88.0, 54.0, 18.0, 0.20, 58.0, 86.0, 28.0),
+            };
+
         // Consider every minority swatch inside this region against larger dominant swatches.
         for pos in 1..active.len() {
             let (m_idx, m_cnt) = active[pos];
@@ -557,7 +571,7 @@ fn consolidate_quantized_regions(
                     continue;
                 }
                 // Dominant swatch must genuinely outweigh the minority swatch inside this region.
-                if d_cnt * 100 < m_cnt * 185 {
+                if d_cnt * 100 < m_cnt * dom_ratio {
                     continue;
                 }
                 let d_rgb = q.palette[d_idx];
@@ -569,23 +583,23 @@ fn consolidate_quantized_regions(
                 let dlum = (m_lum - d_lum).abs();
 
                 // Rule 1: Very similar shade (e.g. peach cheek A/B, yellow twins) — unify!
-                let close_shade = dist <= 40.0 && m_share <= 0.30 && dlum <= 28.0;
+                let close_shade = dist <= close_d && m_share <= close_sh && dlum <= close_dl;
                 // Rule 2: Same-hue minor shading band (e.g. cheek/nose #f7d8cd<->#f2c4a1 dlum=18.3,
                 // mushroom dot #d64664<->#9d324b dlum=31.6) — keeps darker coin rims (dlum>=64) intact.
-                let same_hue_minor = m_share <= 0.28
-                    && dist <= 72.0
-                    && dlum <= 40.0
-                    && same_hue_family(m_rgb, d_rgb, 15.0);
+                let same_hue_minor = m_share <= hue_sh
+                    && dist <= hue_d
+                    && dlum <= hue_dl
+                    && same_hue_family(m_rgb, d_rgb, hue_deg);
                 // Rule 3: On small enclosed shapes (e.g. sparkle star, single letter), snap tiny
-                // foreign color bleeds (<= 14%) into a clear dominant (>= 62%) fill, but never
-                // merge opposite-hue metallic silver into warm peach/orange (dh ~176°).
+                // foreign color bleeds into a clear dominant fill, never merging opposite-hue
+                // metallic silver into warm peach/orange (dh ~176°).
                 let tiny_bleed = allow_tiny_cross_hue
                     && is_tiny
                     && d_idx == active[0].0
-                    && dom_top_share >= 0.62
-                    && m_share <= 0.14
-                    && (dist <= 48.0
-                        || (dist <= 75.0 && same_hue_family(m_rgb, d_rgb, 24.0)));
+                    && dom_top_share >= 0.58
+                    && m_share <= tiny_sh
+                    && (dist <= tiny_d
+                        || (dist <= tiny_hd && same_hue_family(m_rgb, d_rgb, tiny_deg)));
 
                 if (close_shade || same_hue_minor || tiny_bleed)
                     && best_target.map_or(true, |(_, bd)| dist < bd)
@@ -1230,7 +1244,7 @@ mod tests {
             }
         }
 
-        let remapped = consolidate_region_palettes(&mut flat, &ink, w, h, 8);
+        let remapped = consolidate_region_palettes(&mut flat, &ink, w, h, 8, crate::ColorMerge::Sedang);
         assert!(remapped >= 1, "expected minor cheek shade consolidated, got {remapped}");
         // Cheek patch unified to dominant warm peach
         let p_cheek = (18 * w + 10) * 4;
@@ -1241,6 +1255,45 @@ mod tests {
         // White highlight stays pure white
         let p_white = (22 * w + 22) * 4;
         assert_eq!(&flat[p_white..p_white + 3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn color_merge_maksimal_unifies_mushroom_dot_while_ringan_keeps_shadow() {
+        let (w, h) = (64usize, 64usize);
+        let mut flat = vec![255u8; w * h * 4];
+        let mut ink = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let p = (y * w + x) * 4;
+                let in_box = (16..48).contains(&x) && (16..48).contains(&y);
+                let in_inner = (18..46).contains(&x) && (18..46).contains(&y);
+                if in_box && !in_inner {
+                    ink[p] = 0;
+                    ink[p + 1] = 0;
+                    ink[p + 2] = 0;
+                } else if in_inner && x < 37 {
+                    // ~68% bright red (#d64664)
+                    flat[p] = 214;
+                    flat[p + 1] = 70;
+                    flat[p + 2] = 100;
+                } else if in_inner {
+                    // ~32% darker maroon shadow (#9d324b)
+                    flat[p] = 157;
+                    flat[p + 1] = 50;
+                    flat[p + 2] = 75;
+                }
+            }
+        }
+        let mut hafif = flat.clone();
+        let n_ringan = consolidate_region_palettes(&mut hafif, &ink, w, h, 8, crate::ColorMerge::Ringan);
+        assert_eq!(n_ringan, 0, "Ringan must keep a 32% maroon shadow intact");
+        let ps = (32 * w + 42) * 4;
+        assert_eq!(&hafif[ps..ps + 3], &[157, 50, 75]);
+
+        let mut maks = flat;
+        let n_maks = consolidate_region_palettes(&mut maks, &ink, w, h, 8, crate::ColorMerge::Maksimal);
+        assert!(n_maks >= 1, "Maksimal should unify the 32% maroon band into red");
+        assert_eq!(&maks[ps..ps + 3], &[214, 70, 100]);
     }
 
     #[test]

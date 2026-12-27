@@ -77,6 +77,7 @@ impl Preset {
                 tol: 38,
                 gradients: false,
                 centerline: false,
+                color_merge: ColorMerge::Maksimal,
             },
             Preset::Ilustrasi => TraceSettings {
                 mode: UiMode::Color,
@@ -88,6 +89,7 @@ impl Preset {
                 tol: 34,
                 gradients: true,
                 centerline: false,
+                color_merge: ColorMerge::Sedang,
             },
             Preset::Photo => TraceSettings {
                 mode: UiMode::Color,
@@ -99,6 +101,7 @@ impl Preset {
                 tol: 34,
                 gradients: true,
                 centerline: false,
+                color_merge: ColorMerge::Ringan,
             },
             Preset::Lineart => TraceSettings {
                 mode: UiMode::Bw,
@@ -110,6 +113,7 @@ impl Preset {
                 tol: 40,
                 gradients: false,
                 centerline: false,
+                color_merge: ColorMerge::Sedang,
             },
             Preset::Stiker => TraceSettings {
                 mode: UiMode::Color,
@@ -121,7 +125,37 @@ impl Preset {
                 tol: 38,
                 gradients: true,
                 centerline: false,
+                color_merge: ColorMerge::Maksimal,
             },
+        }
+    }
+}
+
+/// Controls how aggressively similar minority shades inside each ink-bounded
+/// region are unified into the region's dominant swatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorMerge {
+    /// Conservative: keeps subtle cel-shading shadows intact.
+    Ringan,
+    /// Balanced default: eliminates cheek/nose seams while keeping clear shadows.
+    #[default]
+    Sedang,
+    /// Flat poster/sticker style: absorbs wider same-hue shadow bands (up to ~42%).
+    Maksimal,
+}
+
+impl ColorMerge {
+    pub const ALL: &'static [ColorMerge] = &[
+        ColorMerge::Ringan,
+        ColorMerge::Sedang,
+        ColorMerge::Maksimal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorMerge::Ringan => "Ringan",
+            ColorMerge::Sedang => "Sedang",
+            ColorMerge::Maksimal => "Maksimal",
         }
     }
 }
@@ -139,6 +173,8 @@ pub struct TraceSettings {
     pub gradients: bool,
     /// Trace thin B&W line art as editable stroked centerlines.
     pub centerline: bool,
+    /// Per-ink-region similar-color merging strength.
+    pub color_merge: ColorMerge,
 }
 
 impl Default for TraceSettings {
@@ -278,6 +314,16 @@ pub fn trace_rgba(
     height: u32,
     settings: TraceSettings,
 ) -> Result<TraceOutput, String> {
+    trace_rgba_inner(rgba, width, height, settings, false)
+}
+
+fn trace_rgba_inner(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    settings: TraceSettings,
+    skip_dark_wall_merge: bool,
+) -> Result<TraceOutput, String> {
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return Err("Ukuran gambar terlalu besar untuk diproses.".to_string());
     }
@@ -366,7 +412,7 @@ pub fn trace_rgba(
         params.ignore_white = true;
         params.ignore_background = true;
     }
-    let cleaned_raster = clean_for_trace(&raster, &mut params);
+    let cleaned_raster = clean_for_trace(&raster, &mut params, eff.color_merge, skip_dark_wall_merge);
     let active_raster = cleaned_raster.as_ref().unwrap_or(&raster);
     let result = match trace_within(active_raster, &params, MAX_ANCHORS) {
         Ok(res) => {
@@ -383,7 +429,7 @@ pub fn trace_rgba(
                 fallback.ignore_background = true;
                 transparent = true;
             }
-            let cleaned_fb = clean_for_trace(&raster, &mut fallback);
+            let cleaned_fb = clean_for_trace(&raster, &mut fallback, eff.color_merge, skip_dark_wall_merge);
             let fb_raster = cleaned_fb.as_ref().unwrap_or(&raster);
             trace_within(fb_raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
         }
@@ -448,7 +494,14 @@ pub fn trace_separated_layers(
     cleanup::close_small_ink_breaks_rgba(&mut ink_clean, w, h);
 
     let mut flat_clean = flat_rgba.to_vec();
-    cleanup::consolidate_region_palettes(&mut flat_clean, &ink_clean, w, h, flat_settings.colors);
+    cleanup::consolidate_region_palettes(
+        &mut flat_clean,
+        &ink_clean,
+        w,
+        h,
+        flat_settings.colors,
+        s.color_merge,
+    );
     cleanup::absorb_stray_islands_in_ink_regions(
         &mut flat_clean,
         &ink_clean,
@@ -471,7 +524,7 @@ pub fn trace_separated_layers(
         flat_settings.colors,
     );
 
-    let flat_out = trace_rgba(&flat_clean, width, height, flat_settings)?;
+    let flat_out = trace_rgba_inner(&flat_clean, width, height, flat_settings, true)?;
     let ink_out = trace_rgba(&ink_clean, width, height, ink_settings)?;
 
     let (flat_defs, flat_body) = split_svg_defs_and_body(&flat_out.svg);
@@ -530,7 +583,12 @@ fn split_svg_defs_and_body(svg: &str) -> (String, String) {
 /// original-pixel-guided AA sliver & false-hue cleanup for limited-color tracing.
 /// When swatches are merged, locks the surviving clean palette into `params` via
 /// `Palette::DocumentLibrary` so `trace_within` cannot regenerate discarded transition colors.
-fn clean_for_trace(raster: &Raster, params: &mut TraceParams) -> Option<Raster> {
+fn clean_for_trace(
+    raster: &Raster,
+    params: &mut TraceParams,
+    color_merge: ColorMerge,
+    skip_dark_wall_merge: bool,
+) -> Option<Raster> {
     if params.mode != Mode::Color || params.palette != Palette::Limited || params.colors < 3 {
         return None;
     }
@@ -538,7 +596,11 @@ fn clean_for_trace(raster: &Raster, params: &mut TraceParams) -> Option<Raster> 
     let mut q = trace::quantize(raster, params);
     let initial_labels = q.labels.clone();
     let merged = cleanup::merge_dirty_ink_and_twin_swatches(&mut q);
-    let reg_merged = cleanup::consolidate_quantized_by_dark_walls(&mut q, w, h);
+    let reg_merged = if skip_dark_wall_merge {
+        0
+    } else {
+        cleanup::consolidate_quantized_by_dark_walls(&mut q, w, h, color_merge)
+    };
     let a1 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
     trace::denoise(&mut q.labels, w, h, params.noise as usize);
     let a2 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
