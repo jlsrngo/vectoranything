@@ -438,7 +438,23 @@ pub fn trace_separated_layers(
         ..s
     };
 
-    let flat_out = trace_rgba(flat_rgba, width, height, flat_settings)?;
+    let mut flat_clean = flat_rgba.to_vec();
+    cleanup::absorb_stray_islands_in_ink_regions(
+        &mut flat_clean,
+        ink_rgba,
+        width as usize,
+        height as usize,
+        flat_settings.colors,
+    );
+    cleanup::absorb_stray_islands_in_ink_regions(
+        &mut flat_clean,
+        ink_rgba,
+        width as usize,
+        height as usize,
+        flat_settings.colors,
+    );
+
+    let flat_out = trace_rgba(&flat_clean, width, height, flat_settings)?;
     let ink_out = trace_rgba(ink_rgba, width, height, ink_settings)?;
 
     let (flat_defs, flat_body) = split_svg_defs_and_body(&flat_out.svg);
