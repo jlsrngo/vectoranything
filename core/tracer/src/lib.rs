@@ -9,6 +9,27 @@ mod svg;
 
 pub use paint::{format_hex, paint_and_weld_at, parse_hex, pick_color_at};
 
+/// Cleans upscale-introduced bright overshoots, dark fringes, and `A <-> B` edge
+/// bleeds before tracing or OCR without hardcoded color lists.
+///
+/// When `orig` (the pre-AI source RGBA buffer) is provided, only novel artifact
+/// colors absent from the local source patch are snapped back. Without `orig`,
+/// a conservative structural edge/blob pass is used instead.
+pub fn dehalo_before_trace(
+    ai_rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    orig: Option<(&[u8], u32, u32)>,
+) -> usize {
+    let (w, h) = (width as usize, height as usize);
+    match orig {
+        Some((orig_rgba, ow, oh)) => {
+            cleanup::dehalo_against_original(ai_rgba, w, h, orig_rgba, ow as usize, oh as usize)
+        }
+        None => cleanup::dehalo_structural(ai_rgba, w, h),
+    }
+}
+
 use trace::{Method, Mode, Palette, Raster, TraceError, TraceParams, trace_within};
 
 /// Cap anchor points so huge noisy photos fail cleanly instead of freezing the UI,

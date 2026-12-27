@@ -2,6 +2,7 @@
 //! consolidation, and false-hue cleanup modules for limited-color tracing.
 
 mod color_math;
+mod dehalo;
 mod ink_gaps;
 mod ink_merge;
 mod region_palette;
@@ -9,6 +10,7 @@ mod slivers;
 mod smooth_walls;
 mod stray_islands;
 
+pub(crate) use dehalo::{dehalo_against_original, dehalo_structural};
 pub(crate) use ink_gaps::{close_ink_gaps_mask, close_small_ink_breaks_rgba};
 pub(crate) use ink_merge::{merge_dirty_ink_and_twin_swatches, surviving_swatches};
 pub(crate) use region_palette::{consolidate_quantized_by_dark_walls, consolidate_region_palettes};
