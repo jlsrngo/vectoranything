@@ -1,13 +1,15 @@
 #[cfg(feature = "engine")]
 pub use tracer::{
-    ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, dehalo_before_trace,
-    format_hex, paint_and_weld_at, parse_hex, pick_color_at, target_dimensions,
+    ColorMerge, OcrOutputMode, OcrTextElement, PaletteSwatch, Preset, TraceOutput, TraceSettings,
+    UiMode, append_text_elements_to_svg, dehalo_before_trace, format_hex, paint_and_weld_at,
+    parse_hex, pick_color_at, sample_ocr_box_colors, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
 pub use stub_types::{
-    ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, dehalo_before_trace,
-    format_hex, paint_and_weld_at, parse_hex, pick_color_at, target_dimensions,
+    ColorMerge, OcrOutputMode, OcrTextElement, PaletteSwatch, Preset, TraceOutput, TraceSettings,
+    UiMode, append_text_elements_to_svg, dehalo_before_trace, format_hex, paint_and_weld_at,
+    parse_hex, pick_color_at, sample_ocr_box_colors, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
@@ -237,6 +239,55 @@ mod stub_types {
         _orig: Option<(&[u8], u32, u32)>,
     ) -> usize {
         0
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum OcrOutputMode {
+        #[default]
+        Curve,
+        Text,
+    }
+
+    impl OcrOutputMode {
+        pub const ALL: &'static [OcrOutputMode] = &[OcrOutputMode::Curve, OcrOutputMode::Text];
+
+        pub fn label(self) -> &'static str {
+            match self {
+                OcrOutputMode::Curve => "Kurva",
+                OcrOutputMode::Text => "Teks",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct OcrTextElement {
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+        pub text: String,
+        pub fill_hex: String,
+        pub cover_bg_hex: Option<String>,
+        pub font_family: String,
+        pub font_weight: &'static str,
+        pub font_style: &'static str,
+        pub font_size: f64,
+    }
+
+    pub fn append_text_elements_to_svg(svg: &str, _elements: &[OcrTextElement]) -> String {
+        svg.to_string()
+    }
+
+    pub fn sample_ocr_box_colors(
+        _rgba: &[u8],
+        _src_w: u32,
+        _src_h: u32,
+        _bx: u32,
+        _by: u32,
+        _bw: u32,
+        _bh: u32,
+    ) -> (String, Option<String>) {
+        ("#111111".to_string(), None)
     }
 }
 

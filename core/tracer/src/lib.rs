@@ -9,7 +9,11 @@ mod svg;
 mod text_curves;
 
 pub use paint::{format_hex, paint_and_weld_at, parse_hex, pick_color_at};
-pub use text_curves::{CurveCmd, TextCurvePath, append_text_curves_to_svg, render_text_curves_group};
+pub use text_curves::{
+    CurveCmd, OcrOutputMode, OcrTextElement, TextCurvePath, append_text_curves_to_svg,
+    append_text_elements_to_svg, render_text_curves_group, render_text_elements_group,
+    sample_ocr_box_colors,
+};
 
 /// Cleans upscale-introduced bright overshoots, dark fringes, and `A <-> B` edge
 /// bleeds before tracing or OCR without hardcoded color lists.
