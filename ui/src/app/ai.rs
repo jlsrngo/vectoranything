@@ -135,12 +135,27 @@ pub(super) fn apply_ai_enhance(
                     .separate_ink_flat(&rgba, w, h, plan.clone())
                     .map_err(|e| e.to_string())?;
                 if has_restore1x {
-                    // Winning benchmark path: trace crisp recomposed raster (1.97 MB, 1676 shapes, SSIM 93.65%)
-                    // with a gentle highlight-safe saturation lift (+18%) instead of raw 2-layer gray-ring flat_rgb.
+                    // Winning benchmark path (B): recompose crisp raster, apply adaptive De-Halo Struktural
+                    // (saves ~13% SVG bytes / -9% shapes in ~266ms), then adaptive highlight-safe Vivid boost.
                     let mut recomp =
                         enhance::recompose_ink_flat_rgba(&sep.flat_rgba, &sep.ink_rgba, sep.width, sep.height);
-                    enhance::boost_saturation_rgba(&mut recomp, 1.18);
-                    active_parts.push(format!("Restore 1× + Saturasi 1.18× ({})", sep.backend));
+                    active_parts.push(format!("Restore 1× ({})", sep.backend));
+                    if plan.use_dehalo_structural {
+                        let fixed = crate::tracer_client::dehalo_before_trace(
+                            &mut recomp,
+                            sep.width,
+                            sep.height,
+                            None,
+                        );
+                        if fixed > 0 {
+                            active_parts.push(format!("De-Halo Struktural ({fixed} px)"));
+                        }
+                    }
+                    if plan.saturation_factor > 1.01 {
+                        enhance::boost_saturation_rgba(&mut recomp, plan.saturation_factor);
+                        active_parts.push(format!("Vivid {:.2}×", plan.saturation_factor));
+                    }
+                    active_parts.push(format!("saran {}w", plan.recommended_colors));
                     rgba = recomp;
                     ink_rgba = None;
                 } else {

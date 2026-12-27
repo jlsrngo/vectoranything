@@ -28,6 +28,14 @@ pub struct ImageProfile {
     pub gradient_ratio: f32,
     /// Fraction of sampled pixels belonging to dark-neutral ink (`0.0..=1.0`).
     pub ink_ratio: f32,
+    /// Mean saturation (`0.0..=1.0`) of chromatic sampled pixels.
+    pub mean_sat: f32,
+    /// Fraction of chromatic pixels already strongly saturated (`sat >= 0.65`).
+    pub high_sat_ratio: f32,
+    /// Number of significant coarse 16×16×16 RGB color bins (`>= 0.2%` coverage each).
+    pub distinct_color_bins: u32,
+    /// Fraction of high-contrast edge samples exhibiting overshoot/fringe/bleed (`0.0..=1.0`).
+    pub halo_edge_ratio: f32,
 }
 
 /// Actionable execution plan decided before running any AI model or tracer pass.
@@ -36,7 +44,7 @@ pub struct SmartPlan {
     pub profile: ImageProfile,
     /// Optional 2× sharpening / de-JPEG model (`None` when image is already sharp & large!).
     pub upscale: Option<ModelKind>,
-    /// True when `InkFlat` should separate pure black ink from borderless flat/shaded colors.
+    /// True when `Restore1x` / `InkFlat` should run.
     pub separate_ink_flat: bool,
     /// Optional 1× raster artifact refiner fallback when `InkFlat` is unavailable.
     pub refine_raster: Option<ModelKind>,
@@ -45,8 +53,18 @@ pub struct SmartPlan {
     pub refine_paths: bool,
     /// True when tracer should preserve smooth `<linearGradient>` shading instead of cracking it.
     pub use_gradients: bool,
+    /// True when `dehalo_structural` should clean edge overshoots/bleeds before tracing.
+    pub use_dehalo_structural: bool,
+    /// Adaptive highlight-safe saturation factor (`1.00` = neutral, up to `1.22` for muted art).
+    pub saturation_factor: f32,
     /// Recommended B&W ink threshold (0..=100) for separated ink layers.
     pub ink_threshold: u8,
+    /// Algorithmically recommended palette count based on `distinct_color_bins`.
+    pub recommended_colors: u32,
+    /// Algorithmically recommended ColorMerge level (`0`=Ringan, `1`=Sedang, `2`=Maksimal).
+    pub recommended_color_merge: u8,
+    /// Algorithmically recommended smoothing level (`0..=100`).
+    pub recommended_smoothing: u32,
     /// Concise Indonesian explanation of why each stage was enabled or skipped.
     pub reason: String,
 }
@@ -79,6 +97,10 @@ pub fn inspect_image_profile(rgba: &[u8], width: u32, height: u32) -> ImageProfi
             has_gradients: false,
             gradient_ratio: 0.0,
             ink_ratio: 0.0,
+            mean_sat: 0.0,
+            high_sat_ratio: 0.0,
+            distinct_color_bins: 0,
+            halo_edge_ratio: 0.0,
         };
     }
 
@@ -87,9 +109,13 @@ pub fn inspect_image_profile(rgba: &[u8], width: u32, height: u32) -> ImageProfi
     let soft_edges = w.max(h) <= 1280 && has_soft_edges(rgba, w, h);
     let is_flat_art = looks_flat_or_mono(rgba, w, h);
 
-    // Single fast strided pass for dark-ink ratio, pure B&W check, and smooth gradient ramps.
+    // Single fast strided pass for ink, B&W, gradients, saturation, histogram, and edge halos.
     let step = (w.max(h) / 220).max(1);
+    let mut bins = [0u32; 4096];
     let (mut total, mut ink_cnt, mut chroma_cnt, mut grad_cnt) = (0u64, 0u64, 0u64, 0u64);
+    let (mut sat_sum, mut high_sat_cnt) = (0.0_f64, 0u64);
+    let (mut edge_cnt, mut halo_cnt) = (0u64, 0u64);
+
     for y in (4..h.saturating_sub(4)).step_by(step) {
         for x in (4..w.saturating_sub(4)).step_by(step) {
             let i = (y * w + x) * 4;
@@ -103,11 +129,37 @@ pub fn inspect_image_profile(rgba: &[u8], width: u32, height: u32) -> ImageProfi
             let lum = luma_at(rgba, w, x, y);
             total += 1;
 
+            let bin_idx = (((r >> 4) as usize) << 8) | (((g >> 4) as usize) << 4) | ((b >> 4) as usize);
+            bins[bin_idx] = bins[bin_idx].saturating_add(1);
+
             if chroma > 24 {
                 chroma_cnt += 1;
+                let sat = chroma as f64 / maxc.max(1) as f64;
+                sat_sum += sat;
+                if sat >= 0.65 {
+                    high_sat_cnt += 1;
+                }
             }
             if lum < 64.0 && chroma <= 32 {
                 ink_cnt += 1;
+            }
+            // High-contrast edge overshoot / undershoot / ringing check.
+            let lx_prev = luma_at(rgba, w, x - 1, y);
+            let lx_next = luma_at(rgba, w, x + 1, y);
+            let ly_prev = luma_at(rgba, w, x, y - 1);
+            let ly_next = luma_at(rgba, w, x, y + 1);
+            let span_x = (lx_next - lx_prev).abs();
+            let span_y = (ly_next - ly_prev).abs();
+            if span_x >= 55.0 || span_y >= 55.0 {
+                edge_cnt += 1;
+                let (p0, p1) = if span_x >= span_y {
+                    (lx_prev, lx_next)
+                } else {
+                    (ly_prev, ly_next)
+                };
+                if lum > p0.max(p1) + 12.0 || lum < p0.min(p1) - 12.0 {
+                    halo_cnt += 1;
+                }
             }
             // Smooth ramp detector over +-4px: nonzero steady change (wide in [1.0, 48.0])
             // spread smoothly across the 8px window (1px step < 40% of wide) on non-ink pixels.
@@ -116,12 +168,8 @@ pub fn inspect_image_profile(rgba: &[u8], width: u32, height: u32) -> ImageProfi
                 let wy = (luma_at(rgba, w, x, y + 4) - luma_at(rgba, w, x, y - 4)).abs();
                 let wide = wx.max(wy);
                 if (1.0..=48.0).contains(&wide) {
-                    let sx = (luma_at(rgba, w, x + 1, y) - lum)
-                        .abs()
-                        .max((lum - luma_at(rgba, w, x - 1, y)).abs());
-                    let sy = (luma_at(rgba, w, x, y + 1) - lum)
-                        .abs()
-                        .max((lum - luma_at(rgba, w, x, y - 1)).abs());
+                    let sx = (lx_next - lum).abs().max((lum - lx_prev).abs());
+                    let sy = (ly_next - lum).abs().max((lum - ly_prev).abs());
                     let sharp = sx.max(sy);
                     if sharp <= wide * 0.42 + 0.5 && sharp <= 12.0 {
                         grad_cnt += 1;
@@ -137,6 +185,23 @@ pub fn inspect_image_profile(rgba: &[u8], width: u32, height: u32) -> ImageProfi
     let is_pure_bw = total > 0 && chroma_cnt * 100 <= total * 3;
     let has_dark_ink = ink_ratio >= 0.035;
     let has_gradients = !is_pure_bw && grad_ratio >= 0.045;
+    let mean_sat = if chroma_cnt > 0 {
+        (sat_sum / chroma_cnt as f64) as f32
+    } else {
+        0.0
+    };
+    let high_sat_ratio = if chroma_cnt > 0 {
+        high_sat_cnt as f32 / chroma_cnt as f32
+    } else {
+        0.0
+    };
+    let min_bin_hits = (total / 500).max(1) as u32;
+    let distinct_color_bins = bins.iter().filter(|&&c| c >= min_bin_hits).count() as u32;
+    let halo_edge_ratio = if edge_cnt > 0 {
+        halo_cnt as f32 / edge_cnt as f32
+    } else {
+        0.0
+    };
 
     ImageProfile {
         width,
@@ -150,6 +215,10 @@ pub fn inspect_image_profile(rgba: &[u8], width: u32, height: u32) -> ImageProfi
         has_gradients,
         gradient_ratio: grad_ratio,
         ink_ratio,
+        mean_sat,
+        high_sat_ratio,
+        distinct_color_bins,
+        halo_edge_ratio,
     }
 }
 
@@ -214,15 +283,68 @@ pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height:
         52 // cleaner strokes for bold logos & silhouettes
     };
 
+    // 7. Adaptive De-Halo Struktural (flat/inked art with edge halos/bleeds; skips B&W and real photos).
+    let use_dehalo_structural = !p.is_pure_bw
+        && (p.is_flat_art || p.has_dark_ink)
+        && (p.halo_edge_ratio >= 0.03 || p.jpeg_blocky || p.soft_edges || p.has_dark_ink);
+
+    // 8. Adaptive highlight-safe Vivid boost based on image type & existing saturation.
+    let saturation_factor = if p.is_pure_bw {
+        1.00
+    } else if !p.is_flat_art && !p.has_dark_ink {
+        // Natural photo: keep skin/foliage realistic; lift only visibly dull shots.
+        if p.mean_sat < 0.28 { 1.06 } else { 1.00 }
+    } else if p.mean_sat >= 0.56 || p.high_sat_ratio >= 0.50 {
+        1.00 // already vibrant/neon: never over-saturate
+    } else if p.mean_sat >= 0.42 {
+        1.12
+    } else if p.mean_sat >= 0.24 {
+        1.18 // proven sweet spot for comic/poster illustrations
+    } else {
+        1.22
+    };
+
+    // 9. Algorithmic palette count, ColorMerge level (0=Ringan, 1=Sedang, 2=Maksimal), and smoothing.
+    let recommended_colors = if p.is_pure_bw {
+        2
+    } else if p.is_flat_art && !p.has_dark_ink {
+        p.distinct_color_bins.saturating_add(2).clamp(6, 14)
+    } else if p.has_dark_ink {
+        p.distinct_color_bins.clamp(12, 24)
+    } else {
+        p.distinct_color_bins.clamp(24, 36)
+    };
+    let recommended_color_merge = if p.is_flat_art && !p.has_dark_ink {
+        2 // Maksimal: clean flat logo/sticker
+    } else if p.has_dark_ink {
+        1 // Sedang: comic/illustration
+    } else {
+        0 // Ringan: photo/soft shading
+    };
+    let recommended_smoothing = if p.has_dark_ink && p.ink_ratio >= 0.08 {
+        22 // preserves fine cross-hatching & tiny banner text
+    } else if p.is_flat_art {
+        38 // silky curves for flat logos/icons
+    } else {
+        30
+    };
+
     let mut notes = Vec::new();
     match upscale {
         Some(k) => notes.push(format!("{} (perlu penajaman/2×)", k.label())),
         None => notes.push("lewati penajaman 2× (resolusi sudah tajam/besar)".to_string()),
     }
     if separate_ink_flat {
-        notes.push("pisah 2-layer Tinta + Warna via InkFlat".to_string());
+        let model_tag = if has_restore1x { "Restore 1×" } else { "InkFlat" };
+        notes.push(format!("pisah/pulihkan via {model_tag}"));
     } else if refine_raster.is_some() {
         notes.push("rapikan bercak 1× via VectorRefine".to_string());
+    }
+    if use_dehalo_structural {
+        notes.push(format!("De-Halo Struktural (halo {:.1}%)", p.halo_edge_ratio * 100.0));
+    }
+    if saturation_factor > 1.01 {
+        notes.push(format!("Vivid {:.2}× (sat {:.0}%)", saturation_factor, p.mean_sat * 100.0));
     }
     if use_gradients {
         notes.push(format!("aktifkan gradasi SVG (ramp {:.1}%)", p.gradient_ratio * 100.0));
@@ -230,6 +352,7 @@ pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height:
     if refine_paths {
         notes.push("rapikan sudut geometris selektif via PathRefiner".to_string());
     }
+    notes.push(format!("saran {} warna", recommended_colors));
 
     SmartPlan {
         profile: p,
@@ -238,7 +361,12 @@ pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height:
         refine_raster,
         refine_paths,
         use_gradients,
+        use_dehalo_structural,
+        saturation_factor,
         ink_threshold,
+        recommended_colors,
+        recommended_color_merge,
+        recommended_smoothing,
         reason: notes.join(" · "),
     }
 }
@@ -521,6 +649,59 @@ mod tests {
         let before_spread = 210i32 - 90i32;
         let after_spread = rgba[8] as i32 - rgba[9] as i32;
         assert!(after_spread > before_spread, "expected color spread to increase ({after_spread} > {before_spread})");
+    }
+
+    #[test]
+    fn adaptive_planner_distinguishes_bw_neon_and_muted_art() {
+        let enh = Enhancer::new(std::env::temp_dir().join("va-no-models-adaptive"));
+
+        // 1. Pure B&W lineart -> neutral saturation, no de-halo, 2 colors.
+        let mut bw = vec![255u8; 256 * 256 * 4];
+        for y in 0..256 {
+            for x in 0..256 {
+                if (x + y) % 16 < 2 {
+                    let p = (y * 256 + x) * 4;
+                    bw[p..p + 4].copy_from_slice(&[10, 10, 10, 255]);
+                }
+            }
+        }
+        let p_bw = plan_smart_pipeline(&enh, &bw, 256, 256);
+        assert_eq!(p_bw.saturation_factor, 1.00);
+        assert!(!p_bw.use_dehalo_structural);
+        assert_eq!(p_bw.recommended_colors, 2);
+
+        // 2. Already-neon flat logo -> never over-saturate (1.00x), Maksimal merge (2).
+        let mut neon = vec![255u8; 256 * 256 * 4];
+        for y in 32..224 {
+            for x in 32..224 {
+                let p = (y * 256 + x) * 4;
+                let c = if x < 128 { [255, 10, 30, 255] } else { [0, 240, 60, 255] };
+                neon[p..p + 4].copy_from_slice(&c);
+            }
+        }
+        let p_neon = plan_smart_pipeline(&enh, &neon, 256, 256);
+        assert_eq!(p_neon.saturation_factor, 1.00);
+        assert_eq!(p_neon.recommended_color_merge, 2);
+
+        // 3. Muted inked illustration -> auto Vivid lift (> 1.10x), De-Halo Struktural on, Sedang merge (1).
+        let mut muted = vec![245u8; 256 * 256 * 4];
+        for y in 0..256 {
+            for x in 0..256 {
+                let p = (y * 256 + x) * 4;
+                let c = if x < 24 || y < 24 || x > 232 {
+                    [18, 18, 22, 255] // dark ink border
+                } else if x < 128 {
+                    [185, 130, 128, 255] // muted rose
+                } else {
+                    [132, 158, 182, 255] // muted blue
+                };
+                muted[p..p + 4].copy_from_slice(&c);
+            }
+        }
+        let p_muted = plan_smart_pipeline(&enh, &muted, 256, 256);
+        assert!(p_muted.saturation_factor >= 1.12, "got {}", p_muted.saturation_factor);
+        assert!(p_muted.use_dehalo_structural);
+        assert_eq!(p_muted.recommended_color_merge, 1);
     }
 }
 
