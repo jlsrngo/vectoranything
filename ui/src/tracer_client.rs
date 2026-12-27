@@ -163,6 +163,18 @@ pub trait TracerClient: Send + Sync {
         height: u32,
         settings: TraceSettings,
     ) -> Result<TraceOutput, String>;
+
+    fn trace_separated(
+        &self,
+        flat_rgba: &[u8],
+        _ink_rgba: &[u8],
+        width: u32,
+        height: u32,
+        settings: TraceSettings,
+        _ink_threshold: u8,
+    ) -> Result<TraceOutput, String> {
+        self.trace(flat_rgba, width, height, settings)
+    }
 }
 
 #[cfg(feature = "engine")]
@@ -178,6 +190,18 @@ impl TracerClient for RealTracer {
         settings: TraceSettings,
     ) -> Result<TraceOutput, String> {
         tracer::trace_rgba(rgba, width, height, settings)
+    }
+
+    fn trace_separated(
+        &self,
+        flat_rgba: &[u8],
+        ink_rgba: &[u8],
+        width: u32,
+        height: u32,
+        settings: TraceSettings,
+        ink_threshold: u8,
+    ) -> Result<TraceOutput, String> {
+        tracer::trace_separated_layers(flat_rgba, ink_rgba, width, height, settings, ink_threshold)
     }
 }
 

@@ -74,6 +74,19 @@ struct AiCache {
     custom_model: Option<PathBuf>,
     remove_bg: bool,
     rgba: Vec<u8>,
+    ink_rgba: Option<Vec<u8>>,
+    ink_threshold: u8,
+    use_gradients: Option<bool>,
+    width: u32,
+    height: u32,
+    info: Option<String>,
+}
+
+struct AiEnhanceResult {
+    rgba: Vec<u8>,
+    ink_rgba: Option<Vec<u8>>,
+    ink_threshold: u8,
+    use_gradients: Option<bool>,
     width: u32,
     height: u32,
     info: Option<String>,
@@ -716,7 +729,17 @@ impl VectorAnythingApp {
                         && c.remove_bg == ai_remove_bg
                         && (ai_mode != AiEnhanceMode::Custom || c.custom_model == custom_model)
                 })
-                .map(|c| (c.rgba.clone(), c.width, c.height, c.info.clone()))
+                .map(|c| {
+                    (
+                        c.rgba.clone(),
+                        c.ink_rgba.clone(),
+                        c.ink_threshold,
+                        c.use_gradients,
+                        c.width,
+                        c.height,
+                        c.info.clone(),
+                    )
+                })
         } else {
             None
         };
@@ -742,30 +765,59 @@ impl VectorAnythingApp {
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
-                    let (rgba, w, h, new_cache, ai_info) = if let Some((r, cw, ch, info)) = cached_ai {
-                        let (fr, fw, fh) = fit_rgba_to_detail(r, cw, ch, settings.detail, info.is_none())?;
-                        (fr, fw, fh, None, info)
-                    } else if wants_ai {
-                        // Decode native full-resolution pixels first so AI sees real edges/JPEG blocks
-                        // without prior CatmullRom blur or premature downscaling.
-                        let (raw_rgba, nw, nh) = decode_source_rgba(&raw_bytes, src_fmt, svg_rgba)?;
-                        let (er, ew, eh, info) = apply_ai_enhance(
-                            raw_rgba,
-                            nw,
-                            nh,
-                            ai_mode,
-                            custom_model_bg.as_deref(),
-                            ai_remove_bg,
-                        )?;
-                        let cache = Some((er.clone(), ew, eh, info.clone()));
-                        let (fr, fw, fh) = fit_rgba_to_detail(er, ew, eh, settings.detail, info.is_none())?;
-                        (fr, fw, fh, cache, info)
-                    } else {
-                        let (rgba, w, h) =
-                            prepare_pixels(&raw_bytes, src_w, src_h, src_fmt, svg_rgba, settings.detail)?;
-                        (rgba, w, h, None, None)
+                    let (rgba, ink_rgba, ink_threshold, use_gradients, w, h, new_cache, ai_info) =
+                        if let Some((r, ink, thr, grads, cw, ch, info)) = cached_ai {
+                            let (fr, fw, fh) = fit_rgba_to_detail(r, cw, ch, settings.detail, info.is_none())?;
+                            let fink = match ink {
+                                Some(ir) => Some(fit_rgba_to_detail(ir, cw, ch, settings.detail, info.is_none())?.0),
+                                None => None,
+                            };
+                            (fr, fink, thr, grads, fw, fh, None, info)
+                        } else if wants_ai {
+                            // Decode native full-resolution pixels first so AI sees real edges/JPEG blocks
+                            // without prior CatmullRom blur or premature downscaling.
+                            let (raw_rgba, nw, nh) = decode_source_rgba(&raw_bytes, src_fmt, svg_rgba)?;
+                            let res = apply_ai_enhance(
+                                raw_rgba,
+                                nw,
+                                nh,
+                                ai_mode,
+                                custom_model_bg.as_deref(),
+                                ai_remove_bg,
+                            )?;
+                            let cw = res.width;
+                            let ch = res.height;
+                            let info = res.info.clone();
+                            let ink_thr = res.ink_threshold;
+                            let grads = res.use_gradients;
+                            let cache = Some(AiEnhanceResult {
+                                rgba: res.rgba.clone(),
+                                ink_rgba: res.ink_rgba.clone(),
+                                ink_threshold: ink_thr,
+                                use_gradients: grads,
+                                width: cw,
+                                height: ch,
+                                info: info.clone(),
+                            });
+                            let (fr, fw, fh) = fit_rgba_to_detail(res.rgba, cw, ch, settings.detail, info.is_none())?;
+                            let fink = match res.ink_rgba {
+                                Some(ir) => Some(fit_rgba_to_detail(ir, cw, ch, settings.detail, info.is_none())?.0),
+                                None => None,
+                            };
+                            (fr, fink, ink_thr, grads, fw, fh, cache, info)
+                        } else {
+                            let (rgba, w, h) =
+                                prepare_pixels(&raw_bytes, src_w, src_h, src_fmt, svg_rgba, settings.detail)?;
+                            (rgba, None, 45, None, w, h, None, None)
+                        };
+                    let mut eff_settings = settings;
+                    if let Some(g) = use_gradients {
+                        eff_settings.gradients = g;
+                    }
+                    let output = match ink_rgba {
+                        Some(ref ink) => tracer.trace_separated(&rgba, ink, w, h, eff_settings, ink_threshold)?,
+                        None => tracer.trace(&rgba, w, h, eff_settings)?,
                     };
-                    let output = tracer.trace(&rgba, w, h, settings)?;
                     let rendered =
                         Image::from_bytes(ImageFormat::Svg, output.svg.as_bytes().to_vec())
                             .to_image_data(renderer)
@@ -776,7 +828,7 @@ impl VectorAnythingApp {
                             TraceOutput,
                             Arc<RenderImage>,
                             u64,
-                            Option<(Vec<u8>, u32, u32, Option<String>)>,
+                            Option<AiEnhanceResult>,
                             Option<String>,
                         ),
                         String,
@@ -792,16 +844,19 @@ impl VectorAnythingApp {
                 app.tracing_ai = false;
                 match bg_result {
                     Ok((output, image, elapsed_ms, new_cache, ai_info)) => {
-                        if let Some((r, cw, ch, info)) = new_cache {
+                        if let Some(res) = new_cache {
                             app.ai_cache = Some(AiCache {
                                 source_seq,
                                 mode: ai_mode,
                                 custom_model: custom_model.clone(),
                                 remove_bg: ai_remove_bg,
-                                rgba: r,
-                                width: cw,
-                                height: ch,
-                                info,
+                                rgba: res.rgba,
+                                ink_rgba: res.ink_rgba,
+                                ink_threshold: res.ink_threshold,
+                                use_gradients: res.use_gradients,
+                                width: res.width,
+                                height: res.height,
+                                info: res.info,
                             });
                         }
                         app.ai_last_info = ai_info;
@@ -2037,7 +2092,7 @@ impl VectorAnythingApp {
                                             .line_height(px(14.5))
                                             .text_color(theme::muted())
                                             .child(match self.ai_mode {
-                                                AiEnhanceMode::Auto => "Pilih otomatis SPAN 2× / Restorer hanya untuk gambar kecil, buram, atau ber-JPEG.".to_string(),
+                                                AiEnhanceMode::Auto => "Smart Engine: profil gambar otomatis (penajaman 2× selektif, pisah Tinta + Warna via InkFlat, gradasi otomatis).".to_string(),
                                                 AiEnhanceMode::Off => "Lewati AI untuk gambar yang sudah tajam.".to_string(),
                                                 AiEnhanceMode::SpanArt => "SPAN 2× (2x_ModernSpanimationV1, ~2–4 MB): tajamkan tepi logo & ilustrasi flat tanpa halo.".to_string(),
                                                 AiEnhanceMode::SpanPhoto => "SPAN 2× (2x_NomosUni_span_multijpg, ~2–4 MB): bersihkan artefak JPEG & noise umum.".to_string(),
@@ -3256,11 +3311,14 @@ fn apply_ai_enhance(
     mode: AiEnhanceMode,
     custom_model: Option<&Path>,
     remove_bg: bool,
-) -> Result<(Vec<u8>, u32, u32, Option<String>), String> {
+) -> Result<AiEnhanceResult, String> {
     use enhance::{Enhancer, ModelKind};
 
     let enhancer = Enhancer::default();
     let mut active_parts: Vec<String> = Vec::new();
+    let mut ink_rgba: Option<Vec<u8>> = None;
+    let mut ink_threshold: u8 = 45;
+    let mut use_gradients: Option<bool> = None;
 
     match mode {
         AiEnhanceMode::Off => {}
@@ -3278,15 +3336,12 @@ fn apply_ai_enhance(
             w = res.width;
             h = res.height;
         }
-        AiEnhanceMode::Auto | AiEnhanceMode::SpanArt | AiEnhanceMode::SpanPhoto | AiEnhanceMode::RestoreLogo => {
-            let kind = match mode {
-                AiEnhanceMode::Auto => enhancer.pick_auto_model(&rgba, w, h),
-                AiEnhanceMode::SpanArt => Some(ModelKind::SpanArt),
-                AiEnhanceMode::SpanPhoto => Some(ModelKind::SpanPhoto),
-                AiEnhanceMode::RestoreLogo => Some(ModelKind::RestoreLogo),
-                _ => None,
-            };
-            if let Some(k) = kind {
+        AiEnhanceMode::Auto => {
+            let plan = enhancer.plan_smart(&rgba, w, h);
+            use_gradients = Some(plan.use_gradients);
+            ink_threshold = plan.ink_threshold;
+
+            if let Some(k) = plan.upscale {
                 let model_path = enhancer.model_path(k);
                 let max_side = max_input_side_for_path(&model_path, k.scale());
                 (rgba, w, h) = cap_rgba_max_side(rgba, w, h, max_side)?;
@@ -3298,6 +3353,45 @@ fn apply_ai_enhance(
                 w = res.width;
                 h = res.height;
             }
+            if plan.separate_ink_flat {
+                let sep = enhancer
+                    .separate_ink_flat(&rgba, w, h, plan.clone())
+                    .map_err(|e| e.to_string())?;
+                active_parts.push(format!("InkFlat 2-layer ({})", sep.backend));
+                rgba = sep.flat_rgba;
+                ink_rgba = Some(sep.ink_rgba);
+                w = sep.width;
+                h = sep.height;
+            } else if let Some(vk) = plan.refine_raster {
+                let res = enhancer
+                    .enhance_rgba(&rgba, w, h, vk)
+                    .map_err(|e| e.to_string())?;
+                active_parts.push(format!("{} 1× ({})", res.model_name, res.backend));
+                rgba = res.rgba;
+                w = res.width;
+                h = res.height;
+            }
+            if plan.use_gradients {
+                active_parts.push("Gradasi".to_string());
+            }
+        }
+        AiEnhanceMode::SpanArt | AiEnhanceMode::SpanPhoto | AiEnhanceMode::RestoreLogo => {
+            let k = match mode {
+                AiEnhanceMode::SpanArt => ModelKind::SpanArt,
+                AiEnhanceMode::SpanPhoto => ModelKind::SpanPhoto,
+                AiEnhanceMode::RestoreLogo => ModelKind::RestoreLogo,
+                _ => unreachable!(),
+            };
+            let model_path = enhancer.model_path(k);
+            let max_side = max_input_side_for_path(&model_path, k.scale());
+            (rgba, w, h) = cap_rgba_max_side(rgba, w, h, max_side)?;
+            let res = enhancer
+                .enhance_rgba(&rgba, w, h, k)
+                .map_err(|e| e.to_string())?;
+            active_parts.push(format!("{} {}× ({})", res.model_name, res.scale, res.backend));
+            rgba = res.rgba;
+            w = res.width;
+            h = res.height;
         }
     }
 
@@ -3306,6 +3400,9 @@ fn apply_ai_enhance(
             .remove_background_rgba(&rgba, w, h)
             .map_err(|e| e.to_string())?;
         active_parts.push(format!("BG: {}", res.model_name));
+        if res.width != w || res.height != h {
+            ink_rgba = None;
+        }
         rgba = res.rgba;
         w = res.width;
         h = res.height;
@@ -3316,7 +3413,15 @@ fn apply_ai_enhance(
     } else {
         Some(active_parts.join(" + "))
     };
-    Ok((rgba, w, h, info))
+    Ok(AiEnhanceResult {
+        rgba,
+        ink_rgba,
+        ink_threshold,
+        use_gradients,
+        width: w,
+        height: h,
+        info,
+    })
 }
 
 #[cfg(not(feature = "enhance"))]
@@ -3327,9 +3432,17 @@ fn apply_ai_enhance(
     mode: AiEnhanceMode,
     _custom_model: Option<&Path>,
     remove_bg: bool,
-) -> Result<(Vec<u8>, u32, u32, Option<String>), String> {
+) -> Result<AiEnhanceResult, String> {
     if mode == AiEnhanceMode::Auto && !remove_bg {
-        return Ok((rgba, w, h, None));
+        return Ok(AiEnhanceResult {
+            rgba,
+            ink_rgba: None,
+            ink_threshold: 45,
+            use_gradients: None,
+            width: w,
+            height: h,
+            info: None,
+        });
     }
     Err("Fitur AI belum diaktifkan pada build ini.".into())
 }
