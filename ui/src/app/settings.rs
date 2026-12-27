@@ -164,6 +164,29 @@ impl VectorAnythingApp {
         cx.notify();
     }
 
+    pub(super) fn toggle_ai_ocr(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.ai_ocr_enabled = checked;
+        if self.source.is_some() {
+            self.schedule_trace(20, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_ai_ocr_output(
+        &mut self,
+        mode: crate::tracer_client::OcrOutputMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_ocr_output == mode {
+            return;
+        }
+        self.ai_ocr_output = mode;
+        if self.ai_ocr_enabled && self.source.is_some() {
+            self.schedule_trace(20, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn apply_slider(&mut self, field: SliderField, value: f32, release: bool, cx: &mut Context<Self>) {
         let v = value.round() as u32;
         match field {

@@ -672,6 +672,120 @@ impl VectorAnythingApp {
                                                         this.toggle_ai_remove_bg(*checked, cx)
                                                     })),
                                             ),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt(px(8.))
+                                            .border_t_1()
+                                            .border_color(theme::line())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(7.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_start()
+                                                    .justify_between()
+                                                    .gap(px(12.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                    .text_color(theme::ink())
+                                                                    .child("OCR teks (PP-OCRv5 + FontDNA)"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.))
+                                                                    .line_height(px(14.))
+                                                                    .text_color(theme::muted())
+                                                                    .child("Deteksi teks Latin & jaga bold/italic; otomatis fallback ke trace piksel bila ragu."),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Switch::new("ai-ocr-toggle")
+                                                            .checked(self.ai_ocr_enabled)
+                                                            .accessibility_label("OCR teks")
+                                                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                                                this.toggle_ai_ocr(*checked, cx)
+                                                            })),
+                                                    ),
+                                            )
+                                            .when(self.ai_ocr_enabled, |this| {
+                                                this.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(5.))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(8.))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.5))
+                                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                        .text_color(theme::ink())
+                                                                        .child("Hasil OCR"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .gap(px(4.))
+                                                                        .children(
+                                                                            crate::tracer_client::OcrOutputMode::ALL
+                                                                                .iter()
+                                                                                .copied()
+                                                                                .map(|mode| {
+                                                                                    let active = self.ai_ocr_output == mode;
+                                                                                    let id = match mode {
+                                                                                        crate::tracer_client::OcrOutputMode::Curve => "ocr-out-curve",
+                                                                                        crate::tracer_client::OcrOutputMode::Text => "ocr-out-text",
+                                                                                    };
+                                                                                    div()
+                                                                                        .id(id)
+                                                                                        .cursor_pointer()
+                                                                                        .px(px(10.))
+                                                                                        .py(px(4.))
+                                                                                        .rounded(px(7.))
+                                                                                        .border_1()
+                                                                                        .border_color(if active { theme::ink() } else { theme::line() })
+                                                                                        .bg(if active { theme::ink() } else { theme::paper_2() })
+                                                                                        .text_size(px(10.))
+                                                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                        .text_color(if active { theme::paper() } else { theme::ink() })
+                                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                            this.set_ai_ocr_output(mode, cx)
+                                                                                        }))
+                                                                                        .child(mode.label())
+                                                                                }),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(9.5))
+                                                                .line_height(px(13.5))
+                                                                .text_color(theme::muted())
+                                                                .child(match self.ai_ocr_output {
+                                                                    crate::tracer_client::OcrOutputMode::Curve => {
+                                                                        "Kurva (<path>): outline vektor murni tanpa tag <text> (saat ini fallback trace piksel sampai loader .ttf lokal ditambahkan)."
+                                                                    }
+                                                                    crate::tracer_client::OcrOutputMode::Text => {
+                                                                        "Teks (<text>): teks SVG dapat diedit, dengan gaya bold/italic terverifikasi FontDNA (hanya pada teks keyakinan tinggi)."
+                                                                    }
+                                                                }),
+                                                        ),
+                                                )
+                                            }),
                                     ),
                             ),
                     )
