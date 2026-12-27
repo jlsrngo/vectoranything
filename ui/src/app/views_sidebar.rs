@@ -777,7 +777,7 @@ impl VectorAnythingApp {
                                                                 .text_color(theme::muted())
                                                                 .child(match self.ai_ocr_output {
                                                                     crate::tracer_client::OcrOutputMode::Curve => {
-                                                                        "Kurva (<path>): outline vektor murni tanpa tag <text> (saat ini fallback trace piksel sampai loader .ttf lokal ditambahkan)."
+                                                                        "Kurva (<path>): konversi outline font lokal (models/fonts + font OS) tanpa tag <text>; wajib lolos 3-Gate (gaya, rasio, IoU ≥ 0.85)."
                                                                     }
                                                                     crate::tracer_client::OcrOutputMode::Text => {
                                                                         "Teks (<text>): teks SVG dapat diedit, dengan gaya bold/italic terverifikasi FontDNA (hanya pada teks keyakinan tinggi)."

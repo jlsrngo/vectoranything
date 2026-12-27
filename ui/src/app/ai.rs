@@ -292,11 +292,110 @@ pub(super) fn apply_ocr_to_svg(
     }
 
     if output_mode == OcrOutputMode::Curve {
+        let extra_fonts = enhancer.models_dir.join("fonts");
+        let extra_dir = extra_fonts.is_dir().then_some(extra_fonts.as_path());
+        let fonts = crate::tracer_client::discover_local_fonts(extra_dir, 240);
+        if fonts.is_empty() {
+            return (
+                svg,
+                Some("OCR Kurva: tidak ada font .ttf/.otf lokal (pakai trace piksel asli)".to_string()),
+            );
+        }
+        let has_fontdna = enhancer.model_path(ModelKind::FontDna).is_file();
+        let mut matched_paths = Vec::new();
+        let mut cover_rects = Vec::new();
+        let mut fallback_cnt = 0usize;
+
+        for line in good_lines {
+            let mut hint = crate::tracer_client::FontStyleHint::default();
+            if has_fontdna {
+                let crop = crop_rgba_bbox(src_rgba, width, height, line.bbox);
+                if let Ok(prof) = enhance::font_match::analyze_word_font(
+                    &enhancer,
+                    &crop,
+                    line.bbox.width,
+                    line.bbox.height,
+                ) {
+                    if prof.confidence < 0.50 {
+                        fallback_cnt += 1;
+                        continue;
+                    }
+                    if prof.bold_prob >= 0.65 {
+                        hint.is_bold = Some(true);
+                    } else if prof.bold_prob <= 0.25 {
+                        hint.is_bold = Some(false);
+                    }
+                    if prof.italic_prob >= 0.55 {
+                        hint.is_italic = Some(true);
+                    } else if prof.italic_prob <= 0.25 {
+                        hint.is_italic = Some(false);
+                    }
+                    if prof.category_prob >= 0.72 {
+                        match prof.category {
+                            FontCategory::Serif => hint.is_serif = Some(true),
+                            FontCategory::Sans => {
+                                hint.is_serif = Some(false);
+                                hint.is_mono = Some(false);
+                            }
+                            FontCategory::Monospace => hint.is_mono = Some(true),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Some(m) = crate::tracer_client::match_and_outline_text(
+                src_rgba,
+                width,
+                height,
+                line.bbox.x,
+                line.bbox.y,
+                line.bbox.width,
+                line.bbox.height,
+                &line.text,
+                hint,
+                &fonts,
+            ) {
+                // Only replace over uniform solid banners to avoid painting ugly boxes over photos.
+                if let Some(bg_hex) = m.cover_bg_hex {
+                    cover_rects.push((line.bbox, bg_hex));
+                    matched_paths.push(m.path);
+                } else {
+                    fallback_cnt += 1;
+                }
+            } else {
+                fallback_cnt += 1;
+            }
+        }
+
+        if matched_paths.is_empty() {
+            return (
+                svg,
+                Some(format!(
+                    "OCR Kurva: 0 lolos 3-Gate (IoU ≥ 0.85), {fallback_cnt} fallback trace piksel"
+                )),
+            );
+        }
+        let matched_cnt = matched_paths.len();
+        let mut updated = svg;
+        if !cover_rects.is_empty() {
+            if let Some(pos) = updated.rfind("</svg>") {
+                let mut rects = String::new();
+                use std::fmt::Write as _;
+                for (b, bg) in &cover_rects {
+                    let _ = write!(
+                        rects,
+                        r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{bg}"/>"#,
+                        b.x, b.y, b.width, b.height
+                    );
+                }
+                updated.insert_str(pos, &format!(r#"<g id="TeksKurvaLatar">{rects}</g>"#));
+            }
+        }
+        updated = crate::tracer_client::append_text_curves_to_svg(&updated, &matched_paths);
         return (
-            svg,
+            updated,
             Some(format!(
-                "OCR Kurva: {} teks terdeteksi (pakai trace piksel asli sampai loader .ttf lokal siap)",
-                good_lines.len()
+                "OCR Kurva: {matched_cnt} jadi <path>, {fallback_cnt} fallback piksel"
             )),
         );
     }

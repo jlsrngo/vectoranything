@@ -1,15 +1,19 @@
 #[cfg(feature = "engine")]
 pub use tracer::{
-    ColorMerge, OcrOutputMode, OcrTextElement, PaletteSwatch, Preset, TraceOutput, TraceSettings,
-    UiMode, append_text_elements_to_svg, dehalo_before_trace, format_hex, paint_and_weld_at,
-    parse_hex, pick_color_at, sample_ocr_box_colors, target_dimensions,
+    ColorMerge, FontStyleHint, LocalFontFace, MatchedCurveText, OcrOutputMode, OcrTextElement,
+    PaletteSwatch, Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode,
+    append_text_curves_to_svg, append_text_elements_to_svg, dehalo_before_trace,
+    discover_local_fonts, format_hex, match_and_outline_text, paint_and_weld_at, parse_hex,
+    pick_color_at, sample_ocr_box_colors, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
 pub use stub_types::{
-    ColorMerge, OcrOutputMode, OcrTextElement, PaletteSwatch, Preset, TraceOutput, TraceSettings,
-    UiMode, append_text_elements_to_svg, dehalo_before_trace, format_hex, paint_and_weld_at,
-    parse_hex, pick_color_at, sample_ocr_box_colors, target_dimensions,
+    ColorMerge, FontStyleHint, LocalFontFace, MatchedCurveText, OcrOutputMode, OcrTextElement,
+    PaletteSwatch, Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode,
+    append_text_curves_to_svg, append_text_elements_to_svg, dehalo_before_trace,
+    discover_local_fonts, format_hex, match_and_outline_text, paint_and_weld_at, parse_hex,
+    pick_color_at, sample_ocr_box_colors, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
@@ -288,6 +292,52 @@ mod stub_types {
         _bh: u32,
     ) -> (String, Option<String>) {
         ("#111111".to_string(), None)
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct FontStyleHint {
+        pub is_bold: Option<bool>,
+        pub is_italic: Option<bool>,
+        pub is_serif: Option<bool>,
+        pub is_mono: Option<bool>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct LocalFontFace;
+
+    #[derive(Debug, Clone)]
+    pub struct TextCurvePath;
+
+    #[derive(Debug, Clone)]
+    pub struct MatchedCurveText {
+        pub path: TextCurvePath,
+        pub cover_bg_hex: Option<String>,
+        pub matched_family: String,
+        pub pixel_iou: f32,
+    }
+
+    pub fn append_text_curves_to_svg(svg: &str, _paths: &[TextCurvePath]) -> String {
+        svg.to_string()
+    }
+
+    pub fn discover_local_fonts(_extra_dir: Option<&std::path::Path>, _max_fonts: usize) -> Vec<LocalFontFace> {
+        Vec::new()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn match_and_outline_text(
+        _rgba: &[u8],
+        _src_w: u32,
+        _src_h: u32,
+        _bx: u32,
+        _by: u32,
+        _bw: u32,
+        _bh: u32,
+        _text: &str,
+        _hint: FontStyleHint,
+        _fonts: &[LocalFontFace],
+    ) -> Option<MatchedCurveText> {
+        None
     }
 }
 
