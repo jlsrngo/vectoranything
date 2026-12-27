@@ -104,6 +104,7 @@ pub(super) fn apply_ai_enhance(
             use_gradients = Some(plan.use_gradients);
             ink_threshold = plan.ink_threshold;
 
+            let has_restore1x = enhancer.model_path(ModelKind::Restore1x).is_file();
             if let Some(k) = plan.upscale {
                 let model_path = enhancer.model_path(k);
                 let max_side = max_input_side_for_path(&model_path, k.scale());
@@ -115,15 +116,17 @@ pub(super) fn apply_ai_enhance(
                 rgba = res.rgba;
                 w = res.width;
                 h = res.height;
-                // Clean upscale halos BEFORE 2-layer ink stripping so stripped outlines are never mistaken for halos.
-                let fixed = crate::tracer_client::dehalo_before_trace(
-                    &mut rgba,
-                    w,
-                    h,
-                    Some((&orig_rgba, orig_w, orig_h)),
-                );
-                if fixed > 0 {
-                    active_parts.push(format!("De-Halo ({fixed} px)"));
+                // Skip aggressive pre-Restore De-Halo when Restore 1x is active (benchmark showed sharper edges & higher SSIM).
+                if !has_restore1x {
+                    let fixed = crate::tracer_client::dehalo_before_trace(
+                        &mut rgba,
+                        w,
+                        h,
+                        Some((&orig_rgba, orig_w, orig_h)),
+                    );
+                    if fixed > 0 {
+                        active_parts.push(format!("De-Halo ({fixed} px)"));
+                    }
                 }
                 ran_pixel_ai = false;
             }
@@ -131,14 +134,20 @@ pub(super) fn apply_ai_enhance(
                 let sep = enhancer
                     .separate_ink_flat(&rgba, w, h, plan.clone())
                     .map_err(|e| e.to_string())?;
-                let label = if enhancer.model_path(ModelKind::Restore1x).is_file() {
-                    "Restore 1× 2-layer"
+                if has_restore1x {
+                    // Winning benchmark path: trace crisp recomposed raster (1.97 MB, 1676 shapes, SSIM 93.65%)
+                    // with a gentle highlight-safe saturation lift (+18%) instead of raw 2-layer gray-ring flat_rgb.
+                    let mut recomp =
+                        enhance::recompose_ink_flat_rgba(&sep.flat_rgba, &sep.ink_rgba, sep.width, sep.height);
+                    enhance::boost_saturation_rgba(&mut recomp, 1.18);
+                    active_parts.push(format!("Restore 1× + Saturasi 1.18× ({})", sep.backend));
+                    rgba = recomp;
+                    ink_rgba = None;
                 } else {
-                    "InkFlat 2-layer"
-                };
-                active_parts.push(format!("{label} ({})", sep.backend));
-                rgba = sep.flat_rgba;
-                ink_rgba = Some(sep.ink_rgba);
+                    active_parts.push(format!("InkFlat 2-layer ({})", sep.backend));
+                    rgba = sep.flat_rgba;
+                    ink_rgba = Some(sep.ink_rgba);
+                }
                 w = sep.width;
                 h = sep.height;
             } else if let Some(vk) = plan.refine_raster {

@@ -28,8 +28,8 @@ pub use models::{
 };
 pub use ocr_det::{OcrLine, TextBbox, crop_rgba_bbox, decode_ctc, detect_and_read_text, extract_text_boxes};
 pub use smart::{
-    ImageProfile, SeparatedLayers, SmartPlan, inspect_image_profile, plan_smart_pipeline,
-    separate_ink_flat_hybrid,
+    ImageProfile, SeparatedLayers, SmartPlan, boost_saturation_rgba, inspect_image_profile,
+    plan_smart_pipeline, recompose_ink_flat_rgba, separate_ink_flat_hybrid,
 };
 pub use tile::{TileConfig, process_tiled_rgb};
 

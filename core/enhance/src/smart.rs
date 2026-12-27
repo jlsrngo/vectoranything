@@ -507,4 +507,68 @@ mod tests {
         assert!(prof.has_gradients, "expected gradient ramp detection (got {})", prof.gradient_ratio);
         assert!(!prof.is_pure_bw);
     }
+
+    #[test]
+    fn saturation_boost_deepens_color_without_tinting_neutrals() {
+        let mut rgba = vec![
+            250, 250, 250, 255, // near-white -> untouched
+            14, 14, 14, 255,    // near-black -> untouched
+            210, 90, 110, 255,  // muted red -> richer red
+        ];
+        boost_saturation_rgba(&mut rgba, 1.18);
+        assert_eq!(&rgba[0..4], &[250, 250, 250, 255]);
+        assert_eq!(&rgba[4..8], &[14, 14, 14, 255]);
+        let before_spread = 210i32 - 90i32;
+        let after_spread = rgba[8] as i32 - rgba[9] as i32;
+        assert!(after_spread > before_spread, "expected color spread to increase ({after_spread} > {before_spread})");
+    }
+}
+
+/// Recomposes separated `flat_rgba` (colors) and `ink_rgba` (dark ink on white)
+/// back into a single razor-sharp composite RGBA image (`flat * ink_lum`).
+pub fn recompose_ink_flat_rgba(flat_rgba: &[u8], ink_rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let n = (width as usize).saturating_mul(height as usize);
+    let mut out = vec![255u8; n * 4];
+    for i in 0..n {
+        let p = i * 4;
+        if p + 3 >= flat_rgba.len() || p + 3 >= ink_rgba.len() {
+            break;
+        }
+        let lum = ink_rgba[p] as f32 / 255.0;
+        out[p] = (flat_rgba[p] as f32 * lum).round().clamp(0.0, 255.0) as u8;
+        out[p + 1] = (flat_rgba[p + 1] as f32 * lum).round().clamp(0.0, 255.0) as u8;
+        out[p + 2] = (flat_rgba[p + 2] as f32 * lum).round().clamp(0.0, 255.0) as u8;
+        out[p + 3] = flat_rgba[p + 3];
+    }
+    out
+}
+
+/// Luminance-preserving saturation boost that leaves near-white, gray, and near-black
+/// pixels untouched (smooth ramp from chroma `0.04` to `0.12`).
+pub fn boost_saturation_rgba(rgba: &mut [u8], factor: f32) {
+    if (factor - 1.0).abs() < 1e-3 {
+        return;
+    }
+    let extra = factor - 1.0;
+    for px in rgba.chunks_exact_mut(4) {
+        if px[3] < 16 {
+            continue;
+        }
+        let r = px[0] as f32 / 255.0;
+        let g = px[1] as f32 / 255.0;
+        let b = px[2] as f32 / 255.0;
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        let chroma = mx - mn;
+        if chroma <= 0.04 {
+            continue;
+        }
+        // Ramp smoothly so pure whites, grays, and blacks never pick up a color cast.
+        let mask = ((chroma - 0.04) / 0.08).clamp(0.0, 1.0);
+        let eff = 1.0 + extra * mask;
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        px[0] = ((luma + (r - luma) * eff) * 255.0).round().clamp(0.0, 255.0) as u8;
+        px[1] = ((luma + (g - luma) * eff) * 255.0).round().clamp(0.0, 255.0) as u8;
+        px[2] = ((luma + (b - luma) * eff) * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
 }
