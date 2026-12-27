@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelKind {
     /// Vector-clean 2× sharpening for flat art, logos & illustrations
-    /// (`2x_ModernSpanimationV1_fp16.onnx` / `2x_ModernSpanimationV1.onnx`, ~1.5–4 MB).
+    /// (`2x_ModernSpanimationV1_fp16.onnx` / `vectorclean_2x_v2_fp16.onnx`, ~0.8–4 MB).
     SpanArt,
     /// Universal 2× de-JPEG & denoise for photos and compressed images
     /// (`2x_NomosUni_span_multijpg_fp16.onnx` / `2x_NomosUni_span_multijpg.onnx`, ~1.5–4 MB).
@@ -20,6 +20,13 @@ pub enum ModelKind {
     /// Logo/flat-art 1× restoration & JPEG cleanup
     /// (`restorer_fp16.onnx` / `restorer.onnx`, ~38–76 MB, Apache-2.0, Logolabs/inkvec-denoiser-001).
     RestoreLogo,
+    /// 2-Head Ink + Flat-Color separator (`inkflat_convnext_tiny_v1_fp16.onnx`, ~56 MB FP16).
+    /// Outputs pure black `ink_alpha` and borderless `flat_rgb` layers for clean 2-layer SVG tracing.
+    InkFlat,
+    /// Lightweight 1× artifact/speck refiner (`vectorrefine_1x_fp16.onnx`, ~0.8 MB FP16).
+    VectorRefine,
+    /// Contour node & sharp-corner Transformer refiner (`pathrefiner_128_fp16.onnx`, ~15 MB FP16).
+    PathRefiner,
     /// Salient foreground segmentation (`birefnet_lite_fp16.onnx` / `isnet-general-use.onnx` / `u2netp.onnx`).
     RemoveBg,
 }
@@ -29,6 +36,9 @@ impl ModelKind {
         ModelKind::SpanArt,
         ModelKind::SpanPhoto,
         ModelKind::RestoreLogo,
+        ModelKind::InkFlat,
+        ModelKind::VectorRefine,
+        ModelKind::PathRefiner,
         ModelKind::RemoveBg,
     ];
 
@@ -42,7 +52,9 @@ impl ModelKind {
     pub fn candidate_filenames(self) -> &'static [&'static str] {
         match self {
             ModelKind::SpanArt => &[
+                "vectorclean_2x_v2_fp16.onnx",
                 "2x_ModernSpanimationV1_fp16.onnx",
+                "vectorclean_2x_fp16.onnx",
                 "2x_ModernSpanimationV1.onnx",
                 "2x_HFA2k_LUDVAE_SPAN_fp16.onnx",
                 "2x_HFA2k_LUDVAE_SPAN.onnx",
@@ -65,6 +77,19 @@ impl ModelKind {
                 "restorer_fp16.onnx",
                 "restorer.onnx",
             ],
+            ModelKind::InkFlat => &[
+                "inkflat_convnext_tiny_v1_fp16.onnx",
+                "inkflat_convnext_tiny_v1_fp32.onnx",
+                "inkflat_2head_fp16.onnx",
+            ],
+            ModelKind::VectorRefine => &[
+                "vectorrefine_1x_fp16.onnx",
+                "vectorrefine_1x_fp32.onnx",
+            ],
+            ModelKind::PathRefiner => &[
+                "pathrefiner_128_fp16.onnx",
+                "pathrefiner_128_fp32.onnx",
+            ],
             ModelKind::RemoveBg => &[
                 "birefnet_lite_fp16.onnx",
                 "birefnet_lite.onnx",
@@ -83,6 +108,9 @@ impl ModelKind {
             ModelKind::SpanArt => "SPAN 2× Ilustrasi & Logo",
             ModelKind::SpanPhoto => "SPAN 2× Bersihkan JPEG / Foto",
             ModelKind::RestoreLogo => "Pulihkan logo/flat-art (inkvec 1×)",
+            ModelKind::InkFlat => "Pemisah 2-Layer Tinta + Warna (ConvNeXt-Tiny)",
+            ModelKind::VectorRefine => "Perapi Warna 1× (VectorRefine)",
+            ModelKind::PathRefiner => "Perapi Sudut & Kurva SVG (PathRefiner 128)",
             ModelKind::RemoveBg => "Hapus latar pintar (BiRefNet / ISNet / u2netp)",
         }
     }
@@ -90,7 +118,8 @@ impl ModelKind {
     pub fn license(self) -> &'static str {
         match self {
             ModelKind::SpanArt | ModelKind::SpanPhoto => "MIT / CC-BY",
-            ModelKind::RestoreLogo => "Apache-2.0",
+            ModelKind::RestoreLogo | ModelKind::InkFlat => "Apache-2.0",
+            ModelKind::VectorRefine | ModelKind::PathRefiner => "MIT",
             ModelKind::RemoveBg => "MIT / Apache-2.0",
         }
     }
@@ -99,15 +128,22 @@ impl ModelKind {
     pub fn scale(self) -> u32 {
         match self {
             ModelKind::SpanArt | ModelKind::SpanPhoto => 2,
-            ModelKind::RestoreLogo | ModelKind::RemoveBg => 1,
+            ModelKind::RestoreLogo
+            | ModelKind::InkFlat
+            | ModelKind::VectorRefine
+            | ModelKind::PathRefiner
+            | ModelKind::RemoveBg => 1,
         }
     }
 
     pub fn expected_bytes_approx(self) -> &'static str {
         match self {
-            ModelKind::SpanArt => "~2–4 MB",
+            ModelKind::SpanArt => "~0.8–4 MB",
             ModelKind::SpanPhoto => "~2–4 MB",
             ModelKind::RestoreLogo => "~38–76 MB",
+            ModelKind::InkFlat => "~56 MB",
+            ModelKind::VectorRefine => "~0.8 MB",
+            ModelKind::PathRefiner => "~15 MB",
             ModelKind::RemoveBg => "~4.7–88 MB",
         }
     }

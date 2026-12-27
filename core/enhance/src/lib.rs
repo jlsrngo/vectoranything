@@ -12,12 +12,17 @@
 //! clean error and can transparently fall back to deterministic `core/tracer`.
 
 pub mod models;
+pub mod smart;
 pub mod tile;
 
 use std::path::{Path, PathBuf};
 
 pub use models::{
     ModelKind, ModelStatus, default_models_dir, discover_custom_models, inspect_models, sha256_file,
+};
+pub use smart::{
+    ImageProfile, SeparatedLayers, SmartPlan, inspect_image_profile, plan_smart_pipeline,
+    separate_ink_flat_hybrid,
 };
 pub use tile::{TileConfig, process_tiled_rgb};
 
@@ -95,6 +100,22 @@ impl Enhancer {
         preferred
             .into_iter()
             .find(|&kind| self.model_path(kind).is_file())
+    }
+
+    /// Computes a smart, image-aware preprocessing & tracing plan using only installed models.
+    pub fn plan_smart(&self, rgba: &[u8], width: u32, height: u32) -> SmartPlan {
+        plan_smart_pipeline(self, rgba, width, height)
+    }
+
+    /// Separates RGBA8 artwork into clean `flat_rgba` + `ink_rgba` layers via `InkFlat`.
+    pub fn separate_ink_flat(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        plan: SmartPlan,
+    ) -> Result<SeparatedLayers, EnhanceError> {
+        separate_ink_flat_hybrid(self, rgba, width, height, plan)
     }
 
     /// Runs super-resolution / restoration enhancement for a built-in `ModelKind`.
@@ -774,7 +795,7 @@ fn luma_at(rgba: &[u8], w: usize, x: usize, y: usize) -> f32 {
 
 fn jpeg_blockiness(rgba: &[u8], w: usize, h: usize) -> bool {
     let step = if w.max(h) > 1024 { 2usize } else { 1usize };
-    let (mut b_sum, mut b_cnt) = (0.0f64, 0u64);
+    let (mut b_sum, mut b_cnt, mut b_edges) = (0.0f64, 0u64, 0u64);
     let (mut i_sum, mut i_cnt) = (0.0f64, 0u64);
     for y in (step..h).step_by(step) {
         let on_y = y % 8 == 0;
@@ -785,6 +806,9 @@ fn jpeg_blockiness(rgba: &[u8], w: usize, h: usize) -> bool {
             if on_x {
                 b_sum += dh;
                 b_cnt += 1;
+                if dh > 1.5 {
+                    b_edges += 1;
+                }
             } else {
                 i_sum += dh;
                 i_cnt += 1;
@@ -793,13 +817,16 @@ fn jpeg_blockiness(rgba: &[u8], w: usize, h: usize) -> bool {
             if on_y {
                 b_sum += dv;
                 b_cnt += 1;
+                if dv > 1.5 {
+                    b_edges += 1;
+                }
             } else {
                 i_sum += dv;
                 i_cnt += 1;
             }
         }
     }
-    if b_cnt == 0 || i_cnt == 0 {
+    if b_cnt == 0 || i_cnt == 0 || b_edges * 20 < b_cnt {
         return false;
     }
     let b_avg = b_sum / b_cnt as f64;

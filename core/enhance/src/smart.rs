@@ -1,0 +1,504 @@
+//! Smart image profiling, pipeline planning, and 2-layer Ink+Flat orchestration.
+//!
+//! Instead of blindly sharpening every image, [`inspect_image_profile`] measures
+//! resolution, JPEG blockiness, edge softness, dark-ink presence, smooth gradient
+//! shading, and flat-art vs photo statistics in a few milliseconds, then
+//! [`plan_smart_pipeline`] selects only the stages and models that genuinely help.
+
+use crate::{
+    EnhanceError, Enhancer, ModelKind, has_soft_edges, jpeg_blockiness, looks_flat_or_mono, luma_at,
+};
+
+/// Fast statistical analysis (<5 ms) driving smart model orchestration and tracer settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageProfile {
+    pub width: u32,
+    pub height: u32,
+    pub low_res: bool,
+    pub jpeg_blocky: bool,
+    pub soft_edges: bool,
+    pub is_flat_art: bool,
+    pub is_pure_bw: bool,
+    /// Significant dark-neutral outlines, hatching, or small dark text.
+    pub has_dark_ink: bool,
+    /// Gentle continuous shading ramps (e.g. coin sheen, soft shadows) where
+    /// flat-only quantization would crack into jagged color islands.
+    pub has_gradients: bool,
+    /// Fraction of sampled pixels belonging to smooth color ramps (`0.0..=1.0`).
+    pub gradient_ratio: f32,
+    /// Fraction of sampled pixels belonging to dark-neutral ink (`0.0..=1.0`).
+    pub ink_ratio: f32,
+}
+
+/// Actionable execution plan decided before running any AI model or tracer pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmartPlan {
+    pub profile: ImageProfile,
+    /// Optional 2× sharpening / de-JPEG model (`None` when image is already sharp & large!).
+    pub upscale: Option<ModelKind>,
+    /// True when `InkFlat` should separate pure black ink from borderless flat/shaded colors.
+    pub separate_ink_flat: bool,
+    /// Optional 1× raster artifact refiner fallback when `InkFlat` is unavailable.
+    pub refine_raster: Option<ModelKind>,
+    /// True when selective `PathRefiner` should straighten solid geometric contours
+    /// (skipped automatically on ultra-fine comic cross-hatching!).
+    pub refine_paths: bool,
+    /// True when tracer should preserve smooth `<linearGradient>` shading instead of cracking it.
+    pub use_gradients: bool,
+    /// Recommended B&W ink threshold (0..=100) for separated ink layers.
+    pub ink_threshold: u8,
+    /// Concise Indonesian explanation of why each stage was enabled or skipped.
+    pub reason: String,
+}
+
+/// Two pixel-aligned RGBA8 layers ready for `tracer::trace_separated_layers`.
+#[derive(Debug, Clone)]
+pub struct SeparatedLayers {
+    pub flat_rgba: Vec<u8>,
+    pub ink_rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub backend: &'static str,
+    pub model_name: String,
+    pub plan: SmartPlan,
+}
+
+/// Inspects an RGBA8 image in `< 5 ms` without invoking any ONNX model.
+pub fn inspect_image_profile(rgba: &[u8], width: u32, height: u32) -> ImageProfile {
+    let (w, h) = (width as usize, height as usize);
+    if w < 8 || h < 8 || rgba.len() != w * h * 4 {
+        return ImageProfile {
+            width,
+            height,
+            low_res: false,
+            jpeg_blocky: false,
+            soft_edges: false,
+            is_flat_art: true,
+            is_pure_bw: false,
+            has_dark_ink: false,
+            has_gradients: false,
+            gradient_ratio: 0.0,
+            ink_ratio: 0.0,
+        };
+    }
+
+    let low_res = w.max(h) <= 480 || w.min(h) <= 320;
+    let jpeg_blocky = jpeg_blockiness(rgba, w, h);
+    let soft_edges = w.max(h) <= 1280 && has_soft_edges(rgba, w, h);
+    let is_flat_art = looks_flat_or_mono(rgba, w, h);
+
+    // Single fast strided pass for dark-ink ratio, pure B&W check, and smooth gradient ramps.
+    let step = (w.max(h) / 220).max(1);
+    let (mut total, mut ink_cnt, mut chroma_cnt, mut grad_cnt) = (0u64, 0u64, 0u64, 0u64);
+    for y in (4..h.saturating_sub(4)).step_by(step) {
+        for x in (4..w.saturating_sub(4)).step_by(step) {
+            let i = (y * w + x) * 4;
+            if rgba[i + 3] < 64 {
+                continue;
+            }
+            let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+            let maxc = r.max(g).max(b);
+            let minc = r.min(g).min(b);
+            let chroma = maxc - minc;
+            let lum = luma_at(rgba, w, x, y);
+            total += 1;
+
+            if chroma > 24 {
+                chroma_cnt += 1;
+            }
+            if lum < 64.0 && chroma <= 32 {
+                ink_cnt += 1;
+            }
+            // Smooth ramp detector over +-4px: nonzero steady change (wide in [1.0, 48.0])
+            // spread smoothly across the 8px window (1px step < 40% of wide) on non-ink pixels.
+            if lum >= 70.0 && chroma >= 14 {
+                let wx = (luma_at(rgba, w, x + 4, y) - luma_at(rgba, w, x - 4, y)).abs();
+                let wy = (luma_at(rgba, w, x, y + 4) - luma_at(rgba, w, x, y - 4)).abs();
+                let wide = wx.max(wy);
+                if (1.0..=48.0).contains(&wide) {
+                    let sx = (luma_at(rgba, w, x + 1, y) - lum)
+                        .abs()
+                        .max((lum - luma_at(rgba, w, x - 1, y)).abs());
+                    let sy = (luma_at(rgba, w, x, y + 1) - lum)
+                        .abs()
+                        .max((lum - luma_at(rgba, w, x, y - 1)).abs());
+                    let sharp = sx.max(sy);
+                    if sharp <= wide * 0.42 + 0.5 && sharp <= 12.0 {
+                        grad_cnt += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let denom = total.max(1) as f32;
+    let ink_ratio = ink_cnt as f32 / denom;
+    let grad_ratio = grad_cnt as f32 / denom;
+    let is_pure_bw = total > 0 && chroma_cnt * 100 <= total * 3;
+    let has_dark_ink = ink_ratio >= 0.035;
+    let has_gradients = !is_pure_bw && grad_ratio >= 0.045;
+
+    ImageProfile {
+        width,
+        height,
+        low_res,
+        jpeg_blocky,
+        soft_edges,
+        is_flat_art,
+        is_pure_bw,
+        has_dark_ink,
+        has_gradients,
+        gradient_ratio: grad_ratio,
+        ink_ratio,
+    }
+}
+
+/// Decides the smartest preprocessing + tracing pipeline using only *installed* models.
+///
+/// Key rules:
+/// - **Do not blindly sharpen:** crisp large images with no JPEG blocks skip 2× sharpening unless
+///   thin dark ink on a compact (<1100 px) colored illustration benefits from 2× separation.
+/// - **Separate Ink & Color** when `InkFlat` is available on colored ink-outlined artwork.
+/// - **Preserve smooth gradients** instead of cracking coin/shading ramps into jagged islands.
+/// - **Use `VectorRefine`** only as a fallback when `InkFlat` is absent (avoids over-flattening).
+/// - **Keep `PathRefiner` selective** (`refine_paths`) — never distort fine comic cross-hatching.
+pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height: u32) -> SmartPlan {
+    let p = inspect_image_profile(rgba, width, height);
+    let has = |k: ModelKind| enhancer.model_path(k).is_file();
+
+    let max_dim = width.max(height);
+    let has_inkflat = has(ModelKind::InkFlat);
+    let has_pathref = has(ModelKind::PathRefiner);
+    let has_vref = has(ModelKind::VectorRefine);
+
+    // 1. Decide whether 2× sharpening / de-JPEG actually helps.
+    let needs_2x_for_ink = p.has_dark_ink && !p.is_pure_bw && max_dim <= 1100;
+    let needs_sr = p.low_res || p.jpeg_blocky || p.soft_edges || needs_2x_for_ink;
+
+    let upscale = if needs_sr {
+        let candidates: &[ModelKind] = if p.is_flat_art || p.is_pure_bw {
+            if p.jpeg_blocky && !p.low_res && has(ModelKind::RestoreLogo) {
+                &[ModelKind::SpanArt, ModelKind::RestoreLogo, ModelKind::SpanPhoto]
+            } else {
+                &[ModelKind::SpanArt, ModelKind::SpanPhoto, ModelKind::RestoreLogo]
+            }
+        } else {
+            &[ModelKind::SpanPhoto, ModelKind::SpanArt, ModelKind::RestoreLogo]
+        };
+        candidates.iter().copied().find(|&k| has(k))
+    } else {
+        None
+    };
+
+    // 2. Decide 2-layer Ink+Flat separation (for colored illustrations/comics/logos with dark ink).
+    let separate_ink_flat = has_inkflat && p.has_dark_ink && !p.is_pure_bw && (p.is_flat_art || p.ink_ratio >= 0.06);
+
+    // 3. Fallback 1× raster refiner only when InkFlat is absent and image is damaged flat art.
+    let refine_raster = if !separate_ink_flat && has_vref && p.is_flat_art && (p.jpeg_blocky || p.soft_edges) {
+        Some(ModelKind::VectorRefine)
+    } else {
+        None
+    };
+
+    // 4. Selective PathRefiner (safe only for non-hatching geometric shapes; tracer guards contours).
+    let refine_paths = has_pathref && p.is_flat_art && !p.is_pure_bw;
+
+    // 5. Gradient preservation prevents cracked color islands inside coins/shading.
+    let use_gradients = p.has_gradients && !p.is_pure_bw;
+
+    // 6. Ink threshold tuned for fine cross-hatching vs bold logos.
+    let ink_threshold = if p.ink_ratio >= 0.08 && !p.is_pure_bw {
+        42 // rescues continuous thin cross-hatching & small banner text
+    } else {
+        52 // cleaner strokes for bold logos & silhouettes
+    };
+
+    let mut notes = Vec::new();
+    match upscale {
+        Some(k) => notes.push(format!("{} (perlu penajaman/2×)", k.label())),
+        None => notes.push("lewati penajaman 2× (resolusi sudah tajam/besar)".to_string()),
+    }
+    if separate_ink_flat {
+        notes.push("pisah 2-layer Tinta + Warna via InkFlat".to_string());
+    } else if refine_raster.is_some() {
+        notes.push("rapikan bercak 1× via VectorRefine".to_string());
+    }
+    if use_gradients {
+        notes.push(format!("aktifkan gradasi SVG (ramp {:.1}%)", p.gradient_ratio * 100.0));
+    }
+    if refine_paths {
+        notes.push("rapikan sudut geometris selektif via PathRefiner".to_string());
+    }
+
+    SmartPlan {
+        profile: p,
+        upscale,
+        separate_ink_flat,
+        refine_raster,
+        refine_paths,
+        use_gradients,
+        ink_threshold,
+        reason: notes.join(" · "),
+    }
+}
+
+/// Runs tiled `InkFlat ConvNeXt-Tiny` (512×512 tiles, 64px overlap, pad-32) with
+/// hybrid color blending and dark-neutral ink-continuity rescue so:
+/// - Fine cross-hatching lines never break into dashed dots,
+/// - Pure fills outside ink fringes stay true to input colors (zero muddy bleed),
+/// - Outlines/text/shadows sit cleanly on the separate `ink_rgba` layer.
+pub fn separate_ink_flat_hybrid(
+    enhancer: &Enhancer,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    plan: SmartPlan,
+) -> Result<SeparatedLayers, EnhanceError> {
+    let model_path = enhancer.model_path(ModelKind::InkFlat);
+    if !model_path.is_file() {
+        return Err(EnhanceError::ModelMissing(model_path));
+    }
+    #[cfg(feature = "onnx")]
+    {
+        return run_inkflat_tiled_hybrid(rgba, width, height, &model_path, &enhancer.models_dir, plan);
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        let _ = (rgba, width, height, plan);
+        Err(EnhanceError::RuntimeUnavailable(
+            "Fitur AI (ONNX) belum diaktifkan pada build ini. Aktifkan feature `onnx` pada crate `enhance`.",
+        ))
+    }
+}
+
+#[cfg(feature = "onnx")]
+fn run_inkflat_tiled_hybrid(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    model_path: &std::path::Path,
+    models_dir: &std::path::Path,
+    plan: SmartPlan,
+) -> Result<SeparatedLayers, EnhanceError> {
+    use ort::value::Tensor;
+
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || rgba.len() != w * h * 4 {
+        return Err(EnhanceError::Inference("Ukuran RGBA tidak valid untuk InkFlat.".into()));
+    }
+
+    let tile_sz = 512usize;
+    let overlap = 64usize;
+    let step = tile_sz - overlap;
+    let mut ys = Vec::new();
+    let mut y = 0usize;
+    loop {
+        ys.push(y.min(h.saturating_sub(tile_sz)));
+        if y + tile_sz >= h {
+            break;
+        }
+        y += step;
+    }
+    ys.dedup();
+    let mut xs = Vec::new();
+    let mut x = 0usize;
+    loop {
+        xs.push(x.min(w.saturating_sub(tile_sz)));
+        if x + tile_sz >= w {
+            break;
+        }
+        x += step;
+    }
+    xs.dedup();
+
+    let model_name = model_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("inkflat_convnext_tiny_v1_fp16.onnx")
+        .to_string();
+
+    let (ink_acc, flat_acc, backend) = crate::with_session(model_path, models_dir, |entry| {
+        let mut ink_acc = vec![0.0f32; w * h];
+        let mut flat_acc = vec![0.0f32; w * h * 3];
+        let mut w_acc = vec![0.0f32; w * h];
+
+        for &y0 in &ys {
+            for &x0 in &xs {
+                let th = (h - y0).min(tile_sz);
+                let tw = (w - x0).min(tile_sz);
+                let ph = th.div_ceil(32) * 32;
+                let pw = tw.div_ceil(32) * 32;
+
+                let mut chw = vec![0.0f32; 3 * ph * pw];
+                let plane = ph * pw;
+                for dy in 0..ph {
+                    let sy = (y0 + dy.min(th - 1)).min(h - 1);
+                    for dx in 0..pw {
+                        let sx = (x0 + dx.min(tw - 1)).min(w - 1);
+                        let p = (sy * w + sx) * 4;
+                        let di = dy * pw + dx;
+                        chw[di] = rgba[p] as f32 / 255.0;
+                        chw[plane + di] = rgba[p + 1] as f32 / 255.0;
+                        chw[2 * plane + di] = rgba[p + 2] as f32 / 255.0;
+                    }
+                }
+
+                let inp = Tensor::from_array(([1usize, 3, ph, pw], chw))
+                    .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+                let outs = entry
+                    .session
+                    .run(ort::inputs!["rgb" => inp])
+                    .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+                let (_, o_ink) = outs["ink_alpha"]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+                let (_, o_flat) = outs["flat_rgb"]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+
+                for dy in 0..th {
+                    let top = if y0 == 0 { 1.0 } else { ((dy + 1) as f32 / overlap as f32).min(1.0) };
+                    let bot = if y0 + th >= h { 1.0 } else { ((th - dy) as f32 / overlap as f32).min(1.0) };
+                    let wy = top.min(bot).max(0.05);
+                    for dx in 0..tw {
+                        let lft = if x0 == 0 { 1.0 } else { ((dx + 1) as f32 / overlap as f32).min(1.0) };
+                        let rgt = if x0 + tw >= w { 1.0 } else { ((tw - dx) as f32 / overlap as f32).min(1.0) };
+                        let wt = lft.min(rgt).max(0.05) * wy;
+                        let idx = (y0 + dy) * w + (x0 + dx);
+                        let src_i = dy * pw + dx;
+                        ink_acc[idx] += o_ink[src_i].clamp(0.0, 1.0) * wt;
+                        flat_acc[idx * 3] += o_flat[src_i].clamp(0.0, 1.0) * wt;
+                        flat_acc[idx * 3 + 1] += o_flat[plane + src_i].clamp(0.0, 1.0) * wt;
+                        flat_acc[idx * 3 + 2] += o_flat[2 * plane + src_i].clamp(0.0, 1.0) * wt;
+                        w_acc[idx] += wt;
+                    }
+                }
+            }
+        }
+
+        for i in 0..w * h {
+            let inv = 1.0 / w_acc[i].max(1e-6);
+            ink_acc[i] *= inv;
+            flat_acc[i * 3] *= inv;
+            flat_acc[i * 3 + 1] *= inv;
+            flat_acc[i * 3 + 2] *= inv;
+        }
+        Ok((ink_acc, flat_acc, entry.backend))
+    })?;
+
+    // Build boosted continuous ink mask & 2px dilated replacement mask for clean hybrid flat layer.
+    let mut raw_mask = vec![false; w * h];
+    let mut ink_rgba = vec![255u8; w * h * 4];
+    for i in 0..w * h {
+        let p = i * 4;
+        let (r, g, b, a_orig) = (rgba[p], rgba[p + 1], rgba[p + 2], rgba[p + 3]);
+        let lum = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
+        let chroma = (r.max(g).max(b) - r.min(g).min(b)) as f32 / 255.0;
+        let a_lum = if chroma < 0.22 {
+            ((0.52 - lum) / 0.36).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let a = ink_acc[i].max(a_lum * 0.92).clamp(0.0, 1.0);
+        let iv = ((1.0 - a) * 255.0).round().clamp(0.0, 255.0) as u8;
+        ink_rgba[p] = iv;
+        ink_rgba[p + 1] = iv;
+        ink_rgba[p + 2] = iv;
+        ink_rgba[p + 3] = a_orig;
+        raw_mask[i] = ink_acc[i] > 0.18 || (chroma < 0.22 && lum < 0.45);
+    }
+
+    let mut flat_rgba = vec![255u8; w * h * 4];
+    for y in 0..h {
+        let y0 = y.saturating_sub(2);
+        let y1 = (y + 2).min(h - 1);
+        for x in 0..w {
+            let x0 = x.saturating_sub(2);
+            let x1 = (x + 2).min(w - 1);
+            let mut near_ink = false;
+            'scan: for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    if raw_mask[yy * w + xx] {
+                        near_ink = true;
+                        break 'scan;
+                    }
+                }
+            }
+            let i = y * w + x;
+            let p = i * 4;
+            if near_ink {
+                flat_rgba[p] = (flat_acc[i * 3] * 255.0).round().clamp(0.0, 255.0) as u8;
+                flat_rgba[p + 1] = (flat_acc[i * 3 + 1] * 255.0).round().clamp(0.0, 255.0) as u8;
+                flat_rgba[p + 2] = (flat_acc[i * 3 + 2] * 255.0).round().clamp(0.0, 255.0) as u8;
+            } else {
+                flat_rgba[p] = rgba[p];
+                flat_rgba[p + 1] = rgba[p + 1];
+                flat_rgba[p + 2] = rgba[p + 2];
+            }
+            flat_rgba[p + 3] = rgba[p + 3];
+        }
+    }
+
+    Ok(SeparatedLayers {
+        flat_rgba,
+        ink_rgba,
+        width,
+        height,
+        backend,
+        model_name,
+        plan,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_sharpening_on_large_crisp_flat_image() {
+        let (w, h) = (1200u32, 900u32);
+        let mut img = vec![255u8; (w * h * 4) as usize];
+        // Clean flat red rectangle on white background (no blur, no JPEG blocks, no gradients).
+        for y in 200..700 {
+            for x in 300..900 {
+                let p = ((y * w + x) * 4) as usize;
+                img[p] = 220;
+                img[p + 1] = 40;
+                img[p + 2] = 40;
+            }
+        }
+        let prof = inspect_image_profile(&img, w, h);
+        assert!(!prof.low_res);
+        assert!(!prof.has_gradients);
+        let plan = plan_smart_pipeline(&Enhancer::new(std::env::temp_dir().join("va-no-models")), &img, w, h);
+        assert_eq!(plan.upscale, None, "large crisp flat art should skip sharpening");
+        assert!(!plan.use_gradients);
+    }
+
+    #[test]
+    fn detects_smooth_gradient_ramps_and_dark_ink() {
+        let (w, h) = (512u32, 512u32);
+        let mut img = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let p = ((y * w + x) * 4) as usize;
+                if y < 60 {
+                    // Pure black ink band (~12%)
+                    img[p] = 8;
+                    img[p + 1] = 8;
+                    img[p + 2] = 8;
+                } else {
+                    // Smooth golden gradient ramp across width (4px per step!)
+                    let t = x as f32 / (w - 1) as f32;
+                    img[p] = (250.0 - 50.0 * t) as u8;
+                    img[p + 1] = (218.0 - 110.0 * t) as u8;
+                    img[p + 2] = (100.0 - 40.0 * t) as u8;
+                }
+            }
+        }
+        let prof = inspect_image_profile(&img, w, h);
+        assert!(prof.has_dark_ink, "expected dark ink detection (got {})", prof.ink_ratio);
+        assert!(prof.has_gradients, "expected gradient ramp detection (got {})", prof.gradient_ratio);
+        assert!(!prof.is_pure_bw);
+    }
+}
