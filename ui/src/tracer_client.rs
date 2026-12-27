@@ -1,13 +1,13 @@
 #[cfg(feature = "engine")]
 pub use tracer::{
-    ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, format_hex,
-    paint_and_weld_at, parse_hex, pick_color_at, target_dimensions,
+    ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, dehalo_before_trace,
+    format_hex, paint_and_weld_at, parse_hex, pick_color_at, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
 pub use stub_types::{
-    ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, format_hex,
-    paint_and_weld_at, parse_hex, pick_color_at, target_dimensions,
+    ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, dehalo_before_trace,
+    format_hex, paint_and_weld_at, parse_hex, pick_color_at, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
@@ -226,6 +226,15 @@ mod stub_types {
         _y: u32,
         _target_rgb: [u8; 3],
         _tolerance: f32,
+    ) -> usize {
+        0
+    }
+
+    pub fn dehalo_before_trace(
+        _ai_rgba: &mut [u8],
+        _width: u32,
+        _height: u32,
+        _orig: Option<(&[u8], u32, u32)>,
     ) -> usize {
         0
     }

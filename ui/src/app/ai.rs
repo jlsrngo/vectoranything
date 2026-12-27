@@ -74,6 +74,9 @@ pub(super) fn apply_ai_enhance(
     use enhance::{Enhancer, ModelKind};
 
     let enhancer = Enhancer::default();
+    let orig_rgba = rgba.clone();
+    let (orig_w, orig_h) = (w, h);
+    let mut ran_pixel_ai = false;
     let mut active_parts: Vec<String> = Vec::new();
     let mut ink_rgba: Option<Vec<u8>> = None;
     let mut ink_threshold: u8 = 45;
@@ -94,6 +97,7 @@ pub(super) fn apply_ai_enhance(
             rgba = res.rgba;
             w = res.width;
             h = res.height;
+            ran_pixel_ai = true;
         }
         AiEnhanceMode::Auto => {
             let plan = enhancer.plan_smart(&rgba, w, h);
@@ -111,16 +115,23 @@ pub(super) fn apply_ai_enhance(
                 rgba = res.rgba;
                 w = res.width;
                 h = res.height;
+                ran_pixel_ai = true;
             }
             if plan.separate_ink_flat {
                 let sep = enhancer
                     .separate_ink_flat(&rgba, w, h, plan.clone())
                     .map_err(|e| e.to_string())?;
-                active_parts.push(format!("InkFlat 2-layer ({})", sep.backend));
+                let label = if enhancer.model_path(ModelKind::Restore1x).is_file() {
+                    "Restore 1× 2-layer"
+                } else {
+                    "InkFlat 2-layer"
+                };
+                active_parts.push(format!("{label} ({})", sep.backend));
                 rgba = sep.flat_rgba;
                 ink_rgba = Some(sep.ink_rgba);
                 w = sep.width;
                 h = sep.height;
+                ran_pixel_ai = true;
             } else if let Some(vk) = plan.refine_raster {
                 let res = enhancer
                     .enhance_rgba(&rgba, w, h, vk)
@@ -129,6 +140,7 @@ pub(super) fn apply_ai_enhance(
                 rgba = res.rgba;
                 w = res.width;
                 h = res.height;
+                ran_pixel_ai = true;
             }
             if plan.use_gradients {
                 active_parts.push("Gradasi".to_string());
@@ -151,6 +163,19 @@ pub(super) fn apply_ai_enhance(
             rgba = res.rgba;
             w = res.width;
             h = res.height;
+            ran_pixel_ai = true;
+        }
+    }
+
+    if ran_pixel_ai {
+        let fixed = crate::tracer_client::dehalo_before_trace(
+            &mut rgba,
+            w,
+            h,
+            Some((&orig_rgba, orig_w, orig_h)),
+        );
+        if fixed > 0 {
+            active_parts.push(format!("De-Halo ({fixed} px)"));
         }
     }
 
