@@ -23,10 +23,19 @@ pub enum ModelKind {
     /// 2-Head Ink + Flat-Color separator (`inkflat_convnext_tiny_v1_fp16.onnx`, ~56 MB FP16).
     /// Outputs pure black `ink_alpha` and borderless `flat_rgb` layers for clean 2-layer SVG tracing.
     InkFlat,
+    /// Scale 1× 2-Head Anti-Halo Restoration (`restore_1x_convnext_base_2head_v1_fp16.onnx`, ~180–190 MB FP16).
+    /// Same `rgb -> (ink_alpha, flat_rgb)` contract as `InkFlat` with higher capacity.
+    Restore1x,
     /// Lightweight 1× artifact/speck refiner (`vectorrefine_1x_fp16.onnx`, ~0.8 MB FP16).
     VectorRefine,
     /// Contour node & sharp-corner Transformer refiner (`pathrefiner_128_fp16.onnx`, ~15 MB FP16).
     PathRefiner,
+    /// PP-OCRv5 Mobile text detector (`ppocrv5_mobile_det.onnx`, 4.7 MB, Apache-2.0).
+    OcrDet,
+    /// PP-OCRv5 Latin CTC text recognizer (`ppocrv5_latin_rec.onnx`, 7.5 MB, Apache-2.0).
+    OcrRec,
+    /// ClosedBrain/FontDNA-V2 INT8 typography & style analyzer (`glyphdna_int8.onnx`, 8.5 MB, MIT).
+    FontDna,
     /// Salient foreground segmentation (`birefnet_lite_fp16.onnx` / `isnet-general-use.onnx` / `u2netp.onnx`).
     RemoveBg,
 }
@@ -37,8 +46,12 @@ impl ModelKind {
         ModelKind::SpanPhoto,
         ModelKind::RestoreLogo,
         ModelKind::InkFlat,
+        ModelKind::Restore1x,
         ModelKind::VectorRefine,
         ModelKind::PathRefiner,
+        ModelKind::OcrDet,
+        ModelKind::OcrRec,
+        ModelKind::FontDna,
         ModelKind::RemoveBg,
     ];
 
@@ -82,6 +95,10 @@ impl ModelKind {
                 "inkflat_convnext_tiny_v1_fp32.onnx",
                 "inkflat_2head_fp16.onnx",
             ],
+            ModelKind::Restore1x => &[
+                "restore_1x_convnext_base_2head_v1_fp16.onnx",
+                "restore_1x_convnext_base_2head_v1_fp32.onnx",
+            ],
             ModelKind::VectorRefine => &[
                 "vectorrefine_1x_fp16.onnx",
                 "vectorrefine_1x_fp32.onnx",
@@ -89,6 +106,18 @@ impl ModelKind {
             ModelKind::PathRefiner => &[
                 "pathrefiner_128_fp16.onnx",
                 "pathrefiner_128_fp32.onnx",
+            ],
+            ModelKind::OcrDet => &[
+                "ppocrv5_mobile_det.onnx",
+                "ppocrv5_det.onnx",
+                "ppocrv3_det.onnx",
+            ],
+            ModelKind::OcrRec => &[
+                "ppocrv5_latin_rec.onnx",
+            ],
+            ModelKind::FontDna => &[
+                "glyphdna_int8.onnx",
+                "glyphdna.onnx",
             ],
             ModelKind::RemoveBg => &[
                 "birefnet_lite_fp16.onnx",
@@ -109,8 +138,12 @@ impl ModelKind {
             ModelKind::SpanPhoto => "SPAN 2× Bersihkan JPEG / Foto",
             ModelKind::RestoreLogo => "Pulihkan logo/flat-art (inkvec 1×)",
             ModelKind::InkFlat => "Pemisah 2-Layer Tinta + Warna (ConvNeXt-Tiny)",
+            ModelKind::Restore1x => "Restorasi Anti-Halo 1× (ConvNeXt-Base 2-Head)",
             ModelKind::VectorRefine => "Perapi Warna 1× (VectorRefine)",
             ModelKind::PathRefiner => "Perapi Sudut & Kurva SVG (PathRefiner 128)",
+            ModelKind::OcrDet => "Deteksi Teks OCR (PP-OCRv5 Mobile)",
+            ModelKind::OcrRec => "Baca Teks Latin OCR (PP-OCRv5)",
+            ModelKind::FontDna => "Analisis Gaya Font 3-Gate (FontDNA-V2)",
             ModelKind::RemoveBg => "Hapus latar pintar (BiRefNet / ISNet / u2netp)",
         }
     }
@@ -118,8 +151,12 @@ impl ModelKind {
     pub fn license(self) -> &'static str {
         match self {
             ModelKind::SpanArt | ModelKind::SpanPhoto => "MIT / CC-BY",
-            ModelKind::RestoreLogo | ModelKind::InkFlat => "Apache-2.0",
-            ModelKind::VectorRefine | ModelKind::PathRefiner => "MIT",
+            ModelKind::RestoreLogo
+            | ModelKind::InkFlat
+            | ModelKind::Restore1x
+            | ModelKind::OcrDet
+            | ModelKind::OcrRec => "Apache-2.0",
+            ModelKind::VectorRefine | ModelKind::PathRefiner | ModelKind::FontDna => "MIT",
             ModelKind::RemoveBg => "MIT / Apache-2.0",
         }
     }
@@ -130,8 +167,12 @@ impl ModelKind {
             ModelKind::SpanArt | ModelKind::SpanPhoto => 2,
             ModelKind::RestoreLogo
             | ModelKind::InkFlat
+            | ModelKind::Restore1x
             | ModelKind::VectorRefine
             | ModelKind::PathRefiner
+            | ModelKind::OcrDet
+            | ModelKind::OcrRec
+            | ModelKind::FontDna
             | ModelKind::RemoveBg => 1,
         }
     }
@@ -142,8 +183,12 @@ impl ModelKind {
             ModelKind::SpanPhoto => "~2–4 MB",
             ModelKind::RestoreLogo => "~38–76 MB",
             ModelKind::InkFlat => "~56 MB",
+            ModelKind::Restore1x => "~180–190 MB",
             ModelKind::VectorRefine => "~0.8 MB",
             ModelKind::PathRefiner => "~15 MB",
+            ModelKind::OcrDet => "~4.7 MB",
+            ModelKind::OcrRec => "~7.5 MB",
+            ModelKind::FontDna => "~8.5 MB",
             ModelKind::RemoveBg => "~4.7–88 MB",
         }
     }
