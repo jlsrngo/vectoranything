@@ -397,6 +397,102 @@ pub fn trace_rgba(
     Ok(svg::serialize(&result, width, height, transparent || (eff.mode == UiMode::Bw && eff.remove_bg)))
 }
 
+/// Traces a pre-separated pair of RGBA8 layers (`flat_rgba` from `InkFlat`'s color head +
+/// `ink_rgba` from the boosted ink head) into a single clean 2-layer SVG:
+/// - `<g id="Warna">`: borderless fills with smoother curves and optional `<linearGradient>` shading
+///   (prevents soft coin/shadow ramps from cracking into jagged flat islands).
+/// - `<g id="Tinta">`: pure black ink outlines, cross-hatching, and small text traced with
+///   `snap_curves_to_lines` active for crisp straight strokes.
+pub fn trace_separated_layers(
+    flat_rgba: &[u8],
+    ink_rgba: &[u8],
+    width: u32,
+    height: u32,
+    settings: TraceSettings,
+    ink_threshold: u8,
+) -> Result<TraceOutput, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Dimensi gambar tidak valid.".to_string())?;
+    if flat_rgba.len() != expected || ink_rgba.len() != expected {
+        return Err("Data layer Warna/Tinta tidak lengkap.".to_string());
+    }
+
+    let s = settings.clamped();
+    let flat_settings = TraceSettings {
+        mode: UiMode::Color,
+        smoothing: s.smoothing.saturating_add(8).min(80),
+        detail: s.detail.min(90),
+        centerline: false,
+        ..s
+    };
+    let ink_settings = TraceSettings {
+        mode: UiMode::Bw,
+        threshold: ink_threshold.clamp(20, 80) as u32,
+        detail: s.detail.max(88),
+        smoothing: s.smoothing.clamp(12, 28), // keeps snap_curves_to_lines active for sharp text/stars
+        remove_bg: true,
+        gradients: false,
+        centerline: false,
+        ..s
+    };
+
+    let flat_out = trace_rgba(flat_rgba, width, height, flat_settings)?;
+    let ink_out = trace_rgba(ink_rgba, width, height, ink_settings)?;
+
+    let (flat_defs, flat_body) = split_svg_defs_and_body(&flat_out.svg);
+    let (_ink_defs, ink_body) = split_svg_defs_and_body(&ink_out.svg);
+
+    let mut combined = String::with_capacity(flat_defs.len() + flat_body.len() + ink_body.len() + 256);
+    use std::fmt::Write as _;
+    let _ = write!(
+        combined,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"#
+    );
+    if !flat_defs.is_empty() {
+        let _ = write!(combined, "<defs>{flat_defs}</defs>");
+    }
+    let _ = write!(combined, r#"<g id="Warna">{flat_body}</g><g id="Tinta">{ink_body}</g></svg>"#);
+
+    let mut palette = flat_out.palette;
+    palette.push(PaletteSwatch {
+        hex: "#000000".to_string(),
+        pct: 0.0,
+    });
+    let bytes = combined.len();
+    Ok(TraceOutput {
+        svg: combined,
+        width,
+        height,
+        colors: flat_out.colors.saturating_add(1),
+        paths: flat_out.paths + ink_out.paths,
+        shapes: flat_out.shapes + ink_out.shapes,
+        bytes,
+        transparent: flat_out.transparent,
+        palette,
+    })
+}
+
+fn split_svg_defs_and_body(svg: &str) -> (String, String) {
+    let Some(open_end) = svg.find('>') else {
+        return (String::new(), svg.to_string());
+    };
+    let Some(close_start) = svg.rfind("</svg>") else {
+        return (String::new(), svg[open_end + 1..].to_string());
+    };
+    let inner = &svg[open_end + 1..close_start];
+    if let Some(d_start) = inner.find("<defs>") {
+        if let Some(d_rel_end) = inner[d_start + 6..].find("</defs>") {
+            let d_end = d_start + 6 + d_rel_end;
+            let defs = inner[d_start + 6..d_end].to_string();
+            let body = format!("{}{}", &inner[..d_start], &inner[d_end + 7..]);
+            return (defs, body);
+        }
+    }
+    (String::new(), inner.to_string())
+}
+
 /// Runs dirty-ink charcoal absorption, twin-swatch merging, and two passes of
 /// original-pixel-guided AA sliver & false-hue cleanup for limited-color tracing.
 /// When swatches are merged, locks the surviving clean palette into `params` via
@@ -750,5 +846,44 @@ mod tests {
         );
         assert!(out.svg.starts_with("<svg") && !out.svg.contains("<image"));
         assert!(out.shapes > 0 && out.colors >= 2);
+    }
+
+    #[test]
+    fn trace_separated_layers_emits_two_groups_and_hoists_defs() {
+        let (defs, body) = split_svg_defs_and_body(
+            r#"<svg width="10" height="10"><defs><linearGradient id="g1"/></defs><path d="M0 0h10v10H0z"/></svg>"#,
+        );
+        assert_eq!(defs, r#"<linearGradient id="g1"/>"#);
+        assert_eq!(body, r#"<path d="M0 0h10v10H0z"/>"#);
+
+        let (w, h) = (64u32, 64u32);
+        let mut flat = vec![255u8; (w * h * 4) as usize];
+        let mut ink = vec![255u8; (w * h * 4) as usize];
+        for y in 12..52 {
+            for x in 12..52 {
+                let p = ((y * w + x) * 4) as usize;
+                flat[p] = 240;
+                flat[p + 1] = 170;
+                flat[p + 2] = 60;
+                if y < 15 || y >= 49 || x < 15 || x >= 49 {
+                    ink[p] = 0;
+                    ink[p + 1] = 0;
+                    ink[p + 2] = 0;
+                }
+            }
+        }
+        let s = TraceSettings {
+            mode: UiMode::Color,
+            colors: 8,
+            detail: 85,
+            smoothing: 20,
+            remove_bg: false,
+            gradients: false,
+            ..TraceSettings::default()
+        };
+        let out = trace_separated_layers(&flat, &ink, w, h, s, 45).expect("2-layer trace");
+        assert!(out.svg.contains(r#"<g id="Warna">"#));
+        assert!(out.svg.contains(r#"<g id="Tinta">"#));
+        assert!(out.shapes >= 2 && out.bytes == out.svg.len());
     }
 }
