@@ -35,12 +35,13 @@ pub fn dehalo_before_trace(
     orig: Option<(&[u8], u32, u32)>,
 ) -> usize {
     let (w, h) = (width as usize, height as usize);
-    match orig {
+    let dh = match orig {
         Some((orig_rgba, ow, oh)) => {
             cleanup::dehalo_against_original(ai_rgba, w, h, orig_rgba, ow as usize, oh as usize)
         }
         None => cleanup::dehalo_structural(ai_rgba, w, h),
-    }
+    };
+    dh + cleanup::guard_neutral_ink_white_aa(ai_rgba, w, h)
 }
 
 use trace::{Method, Mode, Palette, Raster, TraceError, TraceParams, trace_within};
