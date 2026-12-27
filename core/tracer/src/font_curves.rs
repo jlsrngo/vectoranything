@@ -13,6 +13,30 @@ use crate::text_curves::{CurveCmd, TextCurvePath};
 
 pub const CURVE_MIN_PIXEL_IOU: f32 = 0.85;
 pub const CURVE_MAX_ASPECT_REL_ERR: f32 = 0.16;
+pub const CLOSEST_MIN_PIXEL_IOU: f32 = 0.50;
+pub const CLOSEST_PREFERRED_MIN_IOU: f32 = 0.42;
+
+/// Matching strictness for OCR `Kurva` (`<path>`) local/Google Font outline replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OcrMatchMode {
+    /// Strict 3-Gate verification (`IoU >= 0.85`, aspect `<= 16%`). Falls back to pixel tracing on mismatch.
+    #[default]
+    Strict,
+    /// Visual-ranking friendly mode: enforces Gate 1 (bold/italic/serif/mono) + tracking fit,
+    /// allowing top visual/Google Font matches with `IoU >= 0.50` (`>= 0.42` if ranked by AI classifier).
+    Closest,
+}
+
+impl OcrMatchMode {
+    pub const ALL: &'static [OcrMatchMode] = &[OcrMatchMode::Strict, OcrMatchMode::Closest];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OcrMatchMode::Strict => "Ketat",
+            OcrMatchMode::Closest => "Paling mirip",
+        }
+    }
+}
 
 /// Expected typography constraints passed from `FontDNA-V2` (optional per axis).
 #[derive(Debug, Clone, Copy, Default)]
@@ -320,6 +344,102 @@ pub fn extract_text_outline_commands(
     Some((scaled, natural_aspect))
 }
 
+/// Extracts Bézier outline commands while distributing extra letter-spacing (tracking)
+/// so glyphs span `bw` cleanly at height `bh` (SVG `textLength` + `lengthAdjust="spacing"`
+/// equivalent). Falls back to uniform scaling if glyphs would overlap negatively.
+pub fn extract_text_outline_with_tracking(
+    font_bytes: &[u8],
+    face_index: u32,
+    text: &str,
+    bx: f64,
+    by: f64,
+    bw: f64,
+    bh: f64,
+) -> Option<(Vec<CurveCmd>, f32)> {
+    let face = Face::parse(font_bytes, face_index).ok()?;
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+
+    let mut b0 = CmdBuilder::new();
+    let mut cursor_x = 0.0_f64;
+    let mut advances = Vec::with_capacity(chars.len());
+    for &ch in &chars {
+        let gid = face.glyph_index(ch)?;
+        b0.ox = cursor_x;
+        let _ = face.outline_glyph(gid, &mut b0);
+        let adv = face.glyph_hor_advance(gid).unwrap_or(0) as f64;
+        advances.push((gid, adv));
+        cursor_x += adv;
+    }
+    if b0.cmds.is_empty()
+        || !b0.min_x.is_finite()
+        || !b0.min_y.is_finite()
+        || b0.max_x <= b0.min_x
+        || b0.max_y <= b0.min_y
+    {
+        return None;
+    }
+    let ink_w = b0.max_x - b0.min_x;
+    let ink_h = b0.max_y - b0.min_y;
+    let natural_aspect = (ink_w / ink_h) as f32;
+    let scale_y = bh / ink_h;
+    let target_ink_w = bw / scale_y;
+    let gaps = chars.len().saturating_sub(1) as f64;
+
+    // Only apply distributed tracking when the box is close to or wider than natural width.
+    if gaps <= 0.0 || target_ink_w < ink_w * 0.85 {
+        return extract_text_outline_commands(font_bytes, face_index, text, bx, by, bw, bh);
+    }
+
+    let extra = (target_ink_w - ink_w) / gaps;
+    let mut b = CmdBuilder::new();
+    let mut cur = 0.0_f64;
+    for &(gid, adv) in &advances {
+        b.ox = cur;
+        let _ = face.outline_glyph(gid, &mut b);
+        cur += adv + extra;
+    }
+    let actual_w = b.max_x - b.min_x;
+    if actual_w <= 0.0 {
+        return None;
+    }
+    let sx = bw / actual_w;
+    let min_x = b.min_x;
+    let max_y = b.max_y;
+    let map = |x: f64, y: f64| -> (f64, f64) {
+        (bx + (x - min_x) * sx, by + (max_y - y) * scale_y)
+    };
+    let scaled = b
+        .cmds
+        .into_iter()
+        .map(|cmd| match cmd {
+            CurveCmd::MoveTo(x, y) => {
+                let (nx, ny) = map(x, y);
+                CurveCmd::MoveTo(nx, ny)
+            }
+            CurveCmd::LineTo(x, y) => {
+                let (nx, ny) = map(x, y);
+                CurveCmd::LineTo(nx, ny)
+            }
+            CurveCmd::QuadTo { cx, cy, x, y } => {
+                let (ncx, ncy) = map(cx, cy);
+                let (nx, ny) = map(x, y);
+                CurveCmd::QuadTo { cx: ncx, cy: ncy, x: nx, y: ny }
+            }
+            CurveCmd::CubicTo { cx1, cy1, cx2, cy2, x, y } => {
+                let (ncx1, ncy1) = map(cx1, cy1);
+                let (ncx2, ncy2) = map(cx2, cy2);
+                let (nx, ny) = map(x, y);
+                CurveCmd::CubicTo { cx1: ncx1, cy1: ncy1, cx2: ncx2, cy2: ncy2, x: nx, y: ny }
+            }
+            CurveCmd::Close => CurveCmd::Close,
+        })
+        .collect();
+    Some((scaled, natural_aspect))
+}
+
 /// Extracts a tight binary foreground glyph mask from an RGBA crop along with
 /// `(fg_hex, optional_solid_banner_bg_hex)`.
 pub fn extract_source_text_mask(
@@ -579,6 +699,41 @@ pub fn match_and_outline_text(
     hint: FontStyleHint,
     fonts: &[LocalFontFace],
 ) -> Option<MatchedCurveText> {
+    match_and_outline_text_with_mode(
+        rgba,
+        src_w,
+        src_h,
+        bx,
+        by,
+        bw,
+        bh,
+        text,
+        hint,
+        fonts,
+        OcrMatchMode::Strict,
+        &[],
+    )
+}
+
+/// Mode-aware local/Google Font outline matcher supporting both:
+/// - `OcrMatchMode::Strict`: enforces Gate 1 + Gate 2 (`<= 16%`) + Gate 3 (`IoU >= 0.85`).
+/// - `OcrMatchMode::Closest`: enforces Gate 1 (`bold`/`italic`/`serif`/`mono`), applies
+///   SVG-equivalent letter-spacing tracking fit, boosts families ranked by visual classifiers
+///   (`preferred_families`), and accepts candidates with `IoU >= 0.50` (`>= 0.42` if preferred).
+pub fn match_and_outline_text_with_mode(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    bx: u32,
+    by: u32,
+    bw: u32,
+    bh: u32,
+    text: &str,
+    hint: FontStyleHint,
+    fonts: &[LocalFontFace],
+    mode: OcrMatchMode,
+    preferred_families: &[String],
+) -> Option<MatchedCurveText> {
     if text.trim().is_empty() || fonts.is_empty() {
         return None;
     }
@@ -598,9 +753,15 @@ pub fn match_and_outline_text(
         tight_src[dst_off..dst_off + tw].copy_from_slice(&src_mask[src_off..src_off + tw]);
     }
 
+    let pref_lower: Vec<String> = preferred_families
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut best_score = f32::NEG_INFINITY;
     let mut best: Option<MatchedCurveText> = None;
     for face in fonts {
-        // Gate 1: Style / Weight / Category guard.
+        // Gate 1: Style / Weight / Category guard (always enforced in both modes).
         if let Some(b) = hint.is_bold {
             if b != face.is_bold {
                 continue;
@@ -625,26 +786,57 @@ pub fn match_and_outline_text(
         let Ok(bytes) = std::fs::read(&face.path) else {
             continue;
         };
-        let Some((cmds, nat_aspect)) =
-            extract_text_outline_commands(&bytes, 0, text, abs_tx, abs_ty, tw as f64, th as f64)
-        else {
+        let fam_low = face.family.to_ascii_lowercase();
+        let pref_rank = pref_lower
+            .iter()
+            .position(|p| fam_low == *p || fam_low.starts_with(p));
+
+        let extracted = match mode {
+            OcrMatchMode::Strict => {
+                extract_text_outline_commands(&bytes, 0, text, abs_tx, abs_ty, tw as f64, th as f64)
+            }
+            OcrMatchMode::Closest => extract_text_outline_with_tracking(
+                &bytes,
+                0,
+                text,
+                abs_tx,
+                abs_ty,
+                tw as f64,
+                th as f64,
+            ),
+        };
+        let Some((cmds, nat_aspect)) = extracted else {
             continue;
         };
 
-        // Gate 2: Geometry (aspect ratio) guard.
-        let aspect_rel = (nat_aspect - src_aspect).abs() / src_aspect.max(0.01);
-        if aspect_rel > CURVE_MAX_ASPECT_REL_ERR {
-            continue;
+        // Gate 2: Geometry (aspect ratio) guard (strict mode only; closest mode uses tracking).
+        if mode == OcrMatchMode::Strict {
+            let aspect_rel = (nat_aspect - src_aspect).abs() / src_aspect.max(0.01);
+            if aspect_rel > CURVE_MAX_ASPECT_REL_ERR {
+                continue;
+            }
         }
 
-        // Gate 3: Binary Pixel-IoU guard (>= 0.85).
+        // Gate 3: Binary Pixel-IoU guard.
         let cand_mask = rasterize_outline_mask(&cmds, abs_tx, abs_ty, tw, th);
         let iou = binary_iou(&tight_src, &cand_mask);
-        if iou < CURVE_MIN_PIXEL_IOU {
+        let min_iou = match mode {
+            OcrMatchMode::Strict => CURVE_MIN_PIXEL_IOU,
+            OcrMatchMode::Closest if pref_rank.is_some() => CLOSEST_PREFERRED_MIN_IOU,
+            OcrMatchMode::Closest => CLOSEST_MIN_PIXEL_IOU,
+        };
+        if iou < min_iou {
             continue;
         }
 
-        if best.as_ref().is_none_or(|b| iou > b.pixel_iou) {
+        // In Closest mode, break ties toward top-ranked visual classifier hits (Storia / FontDNA).
+        let rank_bonus = match (mode, pref_rank) {
+            (OcrMatchMode::Closest, Some(idx)) => (0.10 - idx as f32 * 0.01).max(0.02),
+            _ => 0.0,
+        };
+        let score = iou + rank_bonus;
+        if score > best_score {
+            best_score = score;
             best = Some(MatchedCurveText {
                 path: TextCurvePath {
                     fill_hex: fg_hex.clone(),
@@ -733,5 +925,84 @@ mod tests {
             &faces,
         );
         assert!(rejected.is_none(), "bold->italic mismatch must fall back to pixel tracing");
+    }
+
+    #[test]
+    fn tracking_fit_recovers_wide_spaced_text_in_closest_mode() {
+        let bold_path = Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf");
+        if !bold_path.is_file() {
+            return;
+        }
+        let bytes = std::fs::read(bold_path).unwrap();
+        let (w, h) = (380u32, 70u32);
+        // Render wide-tracked source text (wider than natural advance width).
+        let (cmds, _) =
+            extract_text_outline_with_tracking(&bytes, 0, "MARIO", 16.0, 14.0, 348.0, 42.0).unwrap();
+        let mask = rasterize_outline_mask(&cmds, 0.0, 0.0, w as usize, h as usize);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for (i, &on) in mask.iter().enumerate() {
+            let c = if on { [18, 18, 18, 255] } else { [254, 163, 91, 255] };
+            rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
+        }
+        let faces = vec![inspect_font_face(bold_path).unwrap()];
+        let hint = FontStyleHint {
+            is_bold: Some(true),
+            is_italic: Some(false),
+            is_serif: Some(false),
+            is_mono: Some(false),
+        };
+        // Strict without tracking rejects wide-tracked glyphs; Closest with tracking nails them!
+        assert!(
+            match_and_outline_text_with_mode(
+                &rgba,
+                w,
+                h,
+                0,
+                0,
+                w,
+                h,
+                "MARIO",
+                hint,
+                &faces,
+                OcrMatchMode::Strict,
+                &[],
+            )
+            .is_none()
+        );
+        let closest = match_and_outline_text_with_mode(
+            &rgba,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h,
+            "MARIO",
+            hint,
+            &faces,
+            OcrMatchMode::Closest,
+            &["DejaVuSans-Bold".to_string()],
+        )
+        .expect("closest mode with tracking fit should match wide-tracked text");
+        assert!(closest.pixel_iou >= 0.85, "expected high tracking IoU, got {}", closest.pixel_iou);
+
+        // Gate 1 STILL blocks italic mismatch even in Closest mode!
+        assert!(
+            match_and_outline_text_with_mode(
+                &rgba,
+                w,
+                h,
+                0,
+                0,
+                w,
+                h,
+                "MARIO",
+                FontStyleHint { is_bold: Some(true), is_italic: Some(true), ..Default::default() },
+                &faces,
+                OcrMatchMode::Closest,
+                &["DejaVuSans-Bold".to_string()],
+            )
+            .is_none()
+        );
     }
 }

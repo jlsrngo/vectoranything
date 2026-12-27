@@ -10,9 +10,10 @@ mod svg;
 mod text_curves;
 
 pub use font_curves::{
-    CURVE_MIN_PIXEL_IOU, FontStyleHint, LocalFontFace, MatchedCurveText, discover_local_fonts,
-    extract_source_text_mask, extract_text_outline_commands, inspect_font_face,
-    match_and_outline_text, rasterize_outline_mask,
+    CLOSEST_MIN_PIXEL_IOU, CURVE_MIN_PIXEL_IOU, FontStyleHint, LocalFontFace, MatchedCurveText,
+    OcrMatchMode, discover_local_fonts, extract_source_text_mask, extract_text_outline_commands,
+    extract_text_outline_with_tracking, inspect_font_face, match_and_outline_text,
+    match_and_outline_text_with_mode, rasterize_outline_mask,
 };
 pub use paint::{format_hex, paint_and_weld_at, parse_hex, pick_color_at};
 pub use text_curves::{
