@@ -1,8 +1,8 @@
 #[cfg(feature = "engine")]
-pub use tracer::{PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, target_dimensions};
+pub use tracer::{ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, target_dimensions};
 
 #[cfg(not(feature = "engine"))]
-pub use stub_types::{PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, target_dimensions};
+pub use stub_types::{ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, target_dimensions};
 
 #[cfg(not(feature = "engine"))]
 mod stub_types {
@@ -19,6 +19,30 @@ mod stub_types {
                 UiMode::Color => "Warna",
                 UiMode::Gray => "Abu-abu",
                 UiMode::Bw => "Hitam putih",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum ColorMerge {
+        Ringan,
+        #[default]
+        Sedang,
+        Maksimal,
+    }
+
+    impl ColorMerge {
+        pub const ALL: &'static [ColorMerge] = &[
+            ColorMerge::Ringan,
+            ColorMerge::Sedang,
+            ColorMerge::Maksimal,
+        ];
+
+        pub fn label(self) -> &'static str {
+            match self {
+                ColorMerge::Ringan => "Ringan",
+                ColorMerge::Sedang => "Sedang",
+                ColorMerge::Maksimal => "Maksimal",
             }
         }
     }
@@ -63,6 +87,7 @@ mod stub_types {
                     tol: 38,
                     gradients: false,
                     centerline: false,
+                    color_merge: ColorMerge::Maksimal,
                 },
                 Preset::Ilustrasi => TraceSettings {
                     mode: UiMode::Color,
@@ -74,6 +99,7 @@ mod stub_types {
                     tol: 34,
                     gradients: true,
                     centerline: false,
+                    color_merge: ColorMerge::Sedang,
                 },
                 Preset::Photo => TraceSettings {
                     mode: UiMode::Color,
@@ -85,6 +111,7 @@ mod stub_types {
                     tol: 34,
                     gradients: true,
                     centerline: false,
+                    color_merge: ColorMerge::Ringan,
                 },
                 Preset::Lineart => TraceSettings {
                     mode: UiMode::Bw,
@@ -96,6 +123,7 @@ mod stub_types {
                     tol: 40,
                     gradients: false,
                     centerline: false,
+                    color_merge: ColorMerge::Sedang,
                 },
                 Preset::Stiker => TraceSettings {
                     mode: UiMode::Color,
@@ -107,6 +135,7 @@ mod stub_types {
                     tol: 38,
                     gradients: true,
                     centerline: false,
+                    color_merge: ColorMerge::Maksimal,
                 },
             }
         }
@@ -123,6 +152,7 @@ mod stub_types {
         pub tol: u32,
         pub gradients: bool,
         pub centerline: bool,
+        pub color_merge: ColorMerge,
     }
 
     impl Default for TraceSettings {

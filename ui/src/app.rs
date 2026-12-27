@@ -1,6 +1,6 @@
 use crate::samples::SampleKind;
 use crate::theme;
-use crate::tracer_client::{Preset, TraceOutput, TraceSettings, TracerClient, UiMode, target_dimensions};
+use crate::tracer_client::{ColorMerge, Preset, TraceOutput, TraceSettings, TracerClient, UiMode, target_dimensions};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
@@ -377,6 +377,18 @@ impl VectorAnythingApp {
         self.preset = None;
         if self.source.is_some() {
             self.schedule_trace(30, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_color_merge(&mut self, merge: ColorMerge, cx: &mut Context<Self>) {
+        if self.settings.color_merge == merge {
+            return;
+        }
+        self.settings.color_merge = merge;
+        self.preset = None;
+        if self.source.is_some() {
+            self.schedule_trace(20, cx);
         }
         cx.notify();
     }
@@ -1892,6 +1904,57 @@ impl VectorAnythingApp {
                                                 .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                                     this.toggle_gradients(*checked, cx)
                                                 })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .pt(px(6.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(theme::ink())
+                                                .child("Gabung warna mirip"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(3.))
+                                                .p(px(3.))
+                                                .rounded(px(10.))
+                                                .bg(theme::paper_2())
+                                                .children(ColorMerge::ALL.iter().copied().map(|cm| {
+                                                    let active = s.color_merge == cm;
+                                                    div()
+                                                        .id(ElementId::Name(format!("cm-{}", cm.label()).into()))
+                                                        .cursor_pointer()
+                                                        .flex_1()
+                                                        .py(px(5.))
+                                                        .rounded(px(7.))
+                                                        .bg(if active { theme::ink() } else { rgba(0x00000000) })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(if active { theme::paper() } else { theme::muted() })
+                                                        .on_click(cx.listener(move |this, _, _, cx| this.set_color_merge(cm, cx)))
+                                                        .child(cm.label())
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .line_height(px(14.))
+                                                .text_color(theme::muted())
+                                                .child(match s.color_merge {
+                                                    ColorMerge::Ringan => "Jaga bayangan lembut & detail gradasi.",
+                                                    ColorMerge::Sedang => "Seimbang: hapus belang & seam tipis di 1 wilayah tinta.",
+                                                    ColorMerge::Maksimal => "Flat bersih ala stiker/sablon (serap bayangan senada hingga ~44%).",
+                                                }),
                                         ),
                                 )
                             })
