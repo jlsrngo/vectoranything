@@ -26,6 +26,8 @@ impl VectorAnythingApp {
         let settings = self.settings;
         let ai_mode = self.ai_mode;
         let ai_remove_bg = self.ai_remove_bg;
+        let ai_ocr_enabled = self.ai_ocr_enabled;
+        let ai_ocr_output = self.ai_ocr_output;
         let custom_model = self.ai_custom_model.clone();
         let wants_ai = ai_mode != AiEnhanceMode::Off || ai_remove_bg;
         let cached_ai = if wants_ai {
@@ -73,7 +75,7 @@ impl VectorAnythingApp {
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
-                    let (rgba, ink_rgba, ink_threshold, use_gradients, w, h, new_cache, ai_info) =
+                    let (rgba, ink_rgba, ink_threshold, use_gradients, w, h, new_cache, mut ai_info) =
                         if let Some((r, ink, thr, grads, cw, ch, info)) = cached_ai {
                             let (fr, fw, fh) = fit_rgba_to_detail(r, cw, ch, settings.detail, info.is_none())?;
                             let fink = match ink {
@@ -122,10 +124,28 @@ impl VectorAnythingApp {
                     if let Some(g) = use_gradients {
                         eff_settings.gradients = g;
                     }
-                    let output = match ink_rgba {
+                    let mut output = match ink_rgba {
                         Some(ref ink) => tracer.trace_separated(&rgba, ink, w, h, eff_settings, ink_threshold)?,
                         None => tracer.trace(&rgba, w, h, eff_settings)?,
                     };
+                    if ai_ocr_enabled {
+                        let (ocr_svg, ocr_note) = apply_ocr_to_svg(
+                            output.svg,
+                            &rgba,
+                            ink_rgba.as_deref(),
+                            w,
+                            h,
+                            ai_ocr_output,
+                        );
+                        output.bytes = ocr_svg.len();
+                        output.svg = ocr_svg;
+                        if let Some(note) = ocr_note {
+                            ai_info = Some(match ai_info {
+                                Some(prev) => format!("{prev} + {note}"),
+                                None => note,
+                            });
+                        }
+                    }
                     let editable = EditableLayers {
                         flat_rgba: rgba,
                         ink_rgba,

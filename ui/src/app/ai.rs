@@ -231,3 +231,146 @@ pub(super) fn apply_ai_enhance(
     Err("Fitur AI belum diaktifkan pada build ini.".into())
 }
 
+#[cfg(feature = "enhance")]
+pub(super) fn apply_ocr_to_svg(
+    svg: String,
+    flat_rgba: &[u8],
+    ink_rgba: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    output_mode: crate::tracer_client::OcrOutputMode,
+) -> (String, Option<String>) {
+    use crate::tracer_client::{
+        OcrOutputMode, OcrTextElement, append_text_elements_to_svg, sample_ocr_box_colors,
+    };
+    use enhance::{Enhancer, FontCategory, ModelKind, crop_rgba_bbox, detect_and_read_text};
+
+    let enhancer = Enhancer::default();
+    if !enhancer.model_path(ModelKind::OcrDet).is_file()
+        || !enhancer.model_path(ModelKind::OcrRec).is_file()
+    {
+        return (
+            svg,
+            Some("OCR: taruh ppocrv5_mobile_det.onnx + ppocrv5_latin_rec.onnx + ppocrv5_latin_dict.txt di models/".to_string()),
+        );
+    }
+
+    // Composite ink over flat color so OCR sees crisp outlines & text.
+    let ocr_buf: Vec<u8>;
+    let src_rgba = if let Some(ink) = ink_rgba {
+        if ink.len() == flat_rgba.len() {
+            ocr_buf = flat_rgba
+                .chunks_exact(4)
+                .zip(ink.chunks_exact(4))
+                .flat_map(|(f, k)| {
+                    let lum = (k[0] as u16 + k[1] as u16 + k[2] as u16) / 3;
+                    if lum < 120 {
+                        [0u8, 0, 0, f[3]]
+                    } else {
+                        [f[0], f[1], f[2], f[3]]
+                    }
+                })
+                .collect();
+            &ocr_buf[..]
+        } else {
+            flat_rgba
+        }
+    } else {
+        flat_rgba
+    };
+
+    let lines = match detect_and_read_text(&enhancer, src_rgba, width, height, None) {
+        Ok(l) => l,
+        Err(e) => return (svg, Some(format!("OCR dilewati: {e}"))),
+    };
+    let good_lines: Vec<_> = lines
+        .into_iter()
+        .filter(|l| l.det_score >= 0.70 && l.rec_confidence >= 0.80 && l.text.chars().count() >= 2)
+        .collect();
+    if good_lines.is_empty() {
+        return (svg, Some("OCR: tidak ada teks Latin keyakinan tinggi (pakai trace piksel)".to_string()));
+    }
+
+    if output_mode == OcrOutputMode::Curve {
+        return (
+            svg,
+            Some(format!(
+                "OCR Kurva: {} teks terdeteksi (pakai trace piksel asli sampai loader .ttf lokal siap)",
+                good_lines.len()
+            )),
+        );
+    }
+
+    let has_fontdna = enhancer.model_path(ModelKind::FontDna).is_file();
+    let mut elements = Vec::new();
+    for line in good_lines {
+        let (mut font_family, mut font_weight, mut font_style) =
+            ("sans-serif".to_string(), "normal", "normal");
+        if has_fontdna {
+            let crop = crop_rgba_bbox(src_rgba, width, height, line.bbox);
+            if let Ok(prof) =
+                enhance::font_match::analyze_word_font(&enhancer, &crop, line.bbox.width, line.bbox.height)
+            {
+                if prof.confidence < 0.50 {
+                    // Unsure about bold/italic -> fall back to tracing real glyph pixels.
+                    continue;
+                }
+                font_family = match prof.category {
+                    FontCategory::Serif => "serif",
+                    FontCategory::Sans => "sans-serif",
+                    FontCategory::Display => "sans-serif",
+                    FontCategory::Handwriting => "cursive",
+                    FontCategory::Monospace => "monospace",
+                }
+                .to_string();
+                font_weight = if prof.is_bold() { "bold" } else { "normal" };
+                font_style = if prof.is_italic() { "italic" } else { "normal" };
+            }
+        }
+        let (fg_hex, cover_bg_hex) = sample_ocr_box_colors(
+            src_rgba,
+            width,
+            height,
+            line.bbox.x,
+            line.bbox.y,
+            line.bbox.width,
+            line.bbox.height,
+        );
+        elements.push(OcrTextElement {
+            x: line.bbox.x as f64,
+            y: line.bbox.y as f64,
+            width: line.bbox.width as f64,
+            height: line.bbox.height as f64,
+            text: line.text,
+            fill_hex: fg_hex,
+            cover_bg_hex,
+            font_family,
+            font_weight,
+            font_style,
+            font_size: (line.bbox.height as f64 * 0.82).max(8.0),
+        });
+    }
+
+    if elements.is_empty() {
+        return (
+            svg,
+            Some("OCR Teks: gaya tidak cukup yakin (fallback trace piksel)".to_string()),
+        );
+    }
+    let count = elements.len();
+    let updated = append_text_elements_to_svg(&svg, &elements);
+    (updated, Some(format!("OCR Teks: {count} baris")))
+}
+
+#[cfg(not(feature = "enhance"))]
+pub(super) fn apply_ocr_to_svg(
+    svg: String,
+    _flat_rgba: &[u8],
+    _ink_rgba: Option<&[u8]>,
+    _width: u32,
+    _height: u32,
+    _output_mode: crate::tracer_client::OcrOutputMode,
+) -> (String, Option<String>) {
+    (svg, Some("OCR belum diaktifkan pada build ini.".to_string()))
+}
+
