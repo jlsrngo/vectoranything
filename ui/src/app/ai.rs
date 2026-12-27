@@ -506,3 +506,35 @@ pub(super) fn apply_ocr_to_svg(
     (svg, Some("OCR belum diaktifkan pada build ini.".to_string()))
 }
 
+#[cfg(feature = "enhance")]
+pub(super) fn suggest_smart_settings(
+    raw_bytes: &[u8],
+    format: gpui_kit::ImageFormat,
+    svg_rgba: &Option<(Vec<u8>, u32, u32)>,
+) -> Option<(u32, crate::tracer_client::ColorMerge, u32, bool, bool)> {
+    use crate::tracer_client::ColorMerge;
+    let (rgba, w, h) = super::pixels::decode_source_rgba(raw_bytes, format, svg_rgba.clone()).ok()?;
+    let plan = enhance::Enhancer::default().plan_smart(&rgba, w, h);
+    let merge = match plan.recommended_color_merge {
+        0 => ColorMerge::Ringan,
+        2 => ColorMerge::Maksimal,
+        _ => ColorMerge::Sedang,
+    };
+    Some((
+        plan.recommended_colors,
+        merge,
+        plan.recommended_smoothing,
+        plan.use_gradients,
+        plan.profile.is_pure_bw,
+    ))
+}
+
+#[cfg(not(feature = "enhance"))]
+pub(super) fn suggest_smart_settings(
+    _raw_bytes: &[u8],
+    _format: gpui_kit::ImageFormat,
+    _svg_rgba: &Option<(Vec<u8>, u32, u32)>,
+) -> Option<(u32, crate::tracer_client::ColorMerge, u32, bool, bool)> {
+    None
+}
+

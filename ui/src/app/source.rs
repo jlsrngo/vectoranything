@@ -165,6 +165,23 @@ impl VectorAnythingApp {
         self.source_seq += 1;
         self.ai_cache = None;
         self.ai_last_info = None;
+        if self.ai_mode == AiEnhanceMode::Auto {
+            if let Some((colors, merge, smoothing, gradients, is_bw)) =
+                super::ai::suggest_smart_settings(&src.raw_bytes, src.format, &src.svg_rgba)
+            {
+                self.settings.colors = colors;
+                self.settings.color_merge = merge;
+                self.settings.smoothing = smoothing;
+                self.settings.gradients = gradients;
+                self.settings.mode = if is_bw {
+                    crate::tracer_client::UiMode::Bw
+                } else {
+                    crate::tracer_client::UiMode::Color
+                };
+                self.preset = None;
+                self.pending_slider_sync = true;
+            }
+        }
         self.source = Some(src);
         self.result = None;
         self.trace_error = None;

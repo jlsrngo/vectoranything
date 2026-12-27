@@ -90,6 +90,7 @@ pub struct VectorAnythingApp {
     detail_slider: Entity<SliderState>,
     smooth_slider: Entity<SliderState>,
     tol_slider: Entity<SliderState>,
+    pending_slider_sync: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -217,6 +218,7 @@ impl VectorAnythingApp {
             detail_slider,
             smooth_slider,
             tol_slider,
+            pending_slider_sync: false,
             _subscriptions: subs,
         }
     }
@@ -225,6 +227,10 @@ impl VectorAnythingApp {
 
 impl Render for VectorAnythingApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_slider_sync {
+            self.pending_slider_sync = false;
+            self.sync_sliders(window, cx);
+        }
         let has_source = self.source.is_some();
         let main_content = if has_source {
             div()
