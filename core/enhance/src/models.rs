@@ -36,6 +36,8 @@ pub enum ModelKind {
     OcrRec,
     /// ClosedBrain/FontDNA-V2 INT8 typography & style analyzer (`glyphdna_int8.onnx`, 8.5 MB, MIT).
     FontDna,
+    /// Storia Google Fonts visual classifier (`storia_font_classify.onnx`, ~62 MB, 3,473 classes).
+    StoriaFont,
     /// Salient foreground segmentation (`birefnet_lite_fp16.onnx` / `isnet-general-use.onnx` / `u2netp.onnx`).
     RemoveBg,
 }
@@ -52,6 +54,7 @@ impl ModelKind {
         ModelKind::OcrDet,
         ModelKind::OcrRec,
         ModelKind::FontDna,
+        ModelKind::StoriaFont,
         ModelKind::RemoveBg,
     ];
 
@@ -119,6 +122,9 @@ impl ModelKind {
                 "glyphdna_int8.onnx",
                 "glyphdna.onnx",
             ],
+            ModelKind::StoriaFont => &[
+                "storia_font_classify.onnx",
+            ],
             ModelKind::RemoveBg => &[
                 "birefnet_lite_fp16.onnx",
                 "birefnet_lite.onnx",
@@ -144,6 +150,7 @@ impl ModelKind {
             ModelKind::OcrDet => "Deteksi Teks OCR (PP-OCRv5 Mobile)",
             ModelKind::OcrRec => "Baca Teks Latin OCR (PP-OCRv5)",
             ModelKind::FontDna => "Analisis Gaya Font 3-Gate (FontDNA-V2)",
+            ModelKind::StoriaFont => "Pencari Google Fonts Visual (Storia 3.473 kelas)",
             ModelKind::RemoveBg => "Hapus latar pintar (BiRefNet / ISNet / u2netp)",
         }
     }
@@ -155,7 +162,8 @@ impl ModelKind {
             | ModelKind::InkFlat
             | ModelKind::Restore1x
             | ModelKind::OcrDet
-            | ModelKind::OcrRec => "Apache-2.0",
+            | ModelKind::OcrRec
+            | ModelKind::StoriaFont => "Apache-2.0",
             ModelKind::VectorRefine | ModelKind::PathRefiner | ModelKind::FontDna => "MIT",
             ModelKind::RemoveBg => "MIT / Apache-2.0",
         }
@@ -173,6 +181,7 @@ impl ModelKind {
             | ModelKind::OcrDet
             | ModelKind::OcrRec
             | ModelKind::FontDna
+            | ModelKind::StoriaFont
             | ModelKind::RemoveBg => 1,
         }
     }
@@ -189,6 +198,7 @@ impl ModelKind {
             ModelKind::OcrDet => "~4.7 MB",
             ModelKind::OcrRec => "~7.5 MB",
             ModelKind::FontDna => "~8.5 MB",
+            ModelKind::StoriaFont => "~62 MB",
             ModelKind::RemoveBg => "~4.7–88 MB",
         }
     }

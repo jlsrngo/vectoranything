@@ -15,6 +15,7 @@ pub mod font_match;
 pub mod models;
 pub mod ocr_det;
 pub mod smart;
+pub mod storia_font;
 pub mod tile;
 
 use std::path::{Path, PathBuf};
@@ -30,6 +31,10 @@ pub use ocr_det::{OcrLine, TextBbox, crop_rgba_bbox, decode_ctc, detect_and_read
 pub use smart::{
     ImageProfile, SeparatedLayers, SmartPlan, boost_saturation_rgba, inspect_image_profile,
     plan_smart_pipeline, recompose_ink_flat_rgba, separate_ink_flat_hybrid,
+};
+pub use storia_font::{
+    StoriaFontHit, build_storia_grid_tensor, cached_google_font_path, classify_font_storia,
+    ensure_google_font_cached, google_font_raw_url, parse_storia_classnames,
 };
 pub use tile::{TileConfig, process_tiled_rgb};
 
