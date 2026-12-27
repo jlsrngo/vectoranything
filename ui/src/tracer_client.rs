@@ -1,19 +1,21 @@
 #[cfg(feature = "engine")]
 pub use tracer::{
-    ColorMerge, FontStyleHint, LocalFontFace, MatchedCurveText, OcrOutputMode, OcrTextElement,
-    PaletteSwatch, Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode,
+    ColorMerge, FontStyleHint, LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode,
+    OcrTextElement, PaletteSwatch, Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode,
     append_text_curves_to_svg, append_text_elements_to_svg, dehalo_before_trace,
-    discover_local_fonts, format_hex, match_and_outline_text, paint_and_weld_at, parse_hex,
-    pick_color_at, sample_ocr_box_colors, target_dimensions,
+    discover_local_fonts, format_hex, match_and_outline_text, match_and_outline_text_with_mode,
+    nearest_svg_fill_hex, paint_and_weld_at, parse_hex, pick_color_at, sample_ocr_box_colors,
+    target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
 pub use stub_types::{
-    ColorMerge, FontStyleHint, LocalFontFace, MatchedCurveText, OcrOutputMode, OcrTextElement,
-    PaletteSwatch, Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode,
+    ColorMerge, FontStyleHint, LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode,
+    OcrTextElement, PaletteSwatch, Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode,
     append_text_curves_to_svg, append_text_elements_to_svg, dehalo_before_trace,
-    discover_local_fonts, format_hex, match_and_outline_text, paint_and_weld_at, parse_hex,
-    pick_color_at, sample_ocr_box_colors, target_dimensions,
+    discover_local_fonts, format_hex, match_and_outline_text, match_and_outline_text_with_mode,
+    nearest_svg_fill_hex, paint_and_weld_at, parse_hex, pick_color_at, sample_ocr_box_colors,
+    target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
@@ -324,6 +326,28 @@ mod stub_types {
         Vec::new()
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum OcrMatchMode {
+        #[default]
+        Strict,
+        Closest,
+    }
+
+    impl OcrMatchMode {
+        pub const ALL: &'static [OcrMatchMode] = &[OcrMatchMode::Strict, OcrMatchMode::Closest];
+
+        pub fn label(self) -> &'static str {
+            match self {
+                OcrMatchMode::Strict => "Ketat",
+                OcrMatchMode::Closest => "Paling mirip",
+            }
+        }
+    }
+
+    pub fn nearest_svg_fill_hex(_svg: &str, target_hex: &str) -> String {
+        target_hex.to_string()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn match_and_outline_text(
         _rgba: &[u8],
@@ -336,6 +360,24 @@ mod stub_types {
         _text: &str,
         _hint: FontStyleHint,
         _fonts: &[LocalFontFace],
+    ) -> Option<MatchedCurveText> {
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn match_and_outline_text_with_mode(
+        _rgba: &[u8],
+        _src_w: u32,
+        _src_h: u32,
+        _bx: u32,
+        _by: u32,
+        _bw: u32,
+        _bh: u32,
+        _text: &str,
+        _hint: FontStyleHint,
+        _fonts: &[LocalFontFace],
+        _mode: OcrMatchMode,
+        _preferred_families: &[String],
     ) -> Option<MatchedCurveText> {
         None
     }

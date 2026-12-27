@@ -187,6 +187,21 @@ impl VectorAnythingApp {
         cx.notify();
     }
 
+    pub(super) fn set_ai_ocr_match_mode(
+        &mut self,
+        mode: crate::tracer_client::OcrMatchMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_ocr_match_mode == mode {
+            return;
+        }
+        self.ai_ocr_match_mode = mode;
+        if self.ai_ocr_enabled && self.source.is_some() {
+            self.schedule_trace(20, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn apply_slider(&mut self, field: SliderField, value: f32, release: bool, cx: &mut Context<Self>) {
         let v = value.round() as u32;
         match field {
