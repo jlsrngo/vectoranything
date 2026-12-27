@@ -252,7 +252,7 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
         paths,
         corners,
         noise,
-        method: if s.colors >= 12 {
+        method: if s.mode == UiMode::Color && !try_logo_mode && s.colors >= 4 {
             Method::Overlapping
         } else {
             Method::Abutting
@@ -422,7 +422,12 @@ pub fn trace_separated_layers(
     let s = settings.clamped();
     let flat_settings = TraceSettings {
         mode: UiMode::Color,
-        smoothing: s.smoothing.saturating_add(8).min(80),
+        colors: if s.colors >= 14 {
+            s.colors.saturating_add(2).min(32)
+        } else {
+            s.colors
+        },
+        smoothing: s.smoothing.saturating_add(14).min(82),
         detail: s.detail.min(90),
         centerline: false,
         ..s
@@ -438,24 +443,36 @@ pub fn trace_separated_layers(
         ..s
     };
 
+    let (w, h) = (width as usize, height as usize);
+    let mut ink_clean = ink_rgba.to_vec();
+    cleanup::close_small_ink_breaks_rgba(&mut ink_clean, w, h);
+
     let mut flat_clean = flat_rgba.to_vec();
+    cleanup::consolidate_region_palettes(&mut flat_clean, &ink_clean, w, h, flat_settings.colors);
     cleanup::absorb_stray_islands_in_ink_regions(
         &mut flat_clean,
-        ink_rgba,
-        width as usize,
-        height as usize,
+        &ink_clean,
+        w,
+        h,
         flat_settings.colors,
     );
     cleanup::absorb_stray_islands_in_ink_regions(
         &mut flat_clean,
-        ink_rgba,
-        width as usize,
-        height as usize,
+        &ink_clean,
+        w,
+        h,
+        flat_settings.colors,
+    );
+    cleanup::smooth_region_labels_inside_walls(
+        &mut flat_clean,
+        &ink_clean,
+        w,
+        h,
         flat_settings.colors,
     );
 
     let flat_out = trace_rgba(&flat_clean, width, height, flat_settings)?;
-    let ink_out = trace_rgba(ink_rgba, width, height, ink_settings)?;
+    let ink_out = trace_rgba(&ink_clean, width, height, ink_settings)?;
 
     let (flat_defs, flat_body) = split_svg_defs_and_body(&flat_out.svg);
     let (_ink_defs, ink_body) = split_svg_defs_and_body(&ink_out.svg);
@@ -521,6 +538,7 @@ fn clean_for_trace(raster: &Raster, params: &mut TraceParams) -> Option<Raster> 
     let mut q = trace::quantize(raster, params);
     let initial_labels = q.labels.clone();
     let merged = cleanup::merge_dirty_ink_and_twin_swatches(&mut q);
+    let reg_merged = cleanup::consolidate_quantized_by_dark_walls(&mut q, w, h);
     let a1 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
     trace::denoise(&mut q.labels, w, h, params.noise as usize);
     let a2 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
@@ -536,7 +554,7 @@ fn clean_for_trace(raster: &Raster, params: &mut TraceParams) -> Option<Raster> 
     }
 
     let flat_interiors = !params.gradients;
-    if !flat_interiors && merged + a1 + a2 == 0 {
+    if !flat_interiors && merged + reg_merged + a1 + a2 == 0 {
         return None;
     }
     let cleaned_rgba =

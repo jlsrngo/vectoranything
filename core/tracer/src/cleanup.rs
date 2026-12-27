@@ -259,6 +259,452 @@ pub(crate) fn absorb_stray_islands_in_ink_regions(
     absorbed
 }
 
+/// Builds a binary ink wall mask (`true` = wall) with 1px morphological closing
+/// (`dilate` then `erode`, 8-connected) so tiny hairline breaks in comic outlines
+/// do not let neighboring regions bleed together during region palette consolidation.
+pub(crate) fn close_ink_gaps_mask(ink_rgba: &[u8], w: usize, h: usize, lum_cut: f32) -> Vec<bool> {
+    let n = w * h;
+    if n == 0 || ink_rgba.len() != n * 4 {
+        return vec![false; n];
+    }
+    let mut raw = vec![false; n];
+    for i in 0..n {
+        let p = i * 4;
+        let lum = 0.299 * ink_rgba[p] as f32
+            + 0.587 * ink_rgba[p + 1] as f32
+            + 0.114 * ink_rgba[p + 2] as f32;
+        raw[i] = lum < lum_cut;
+    }
+    // 1px dilate (3x3)
+    let mut dil = vec![false; n];
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        for x in 0..w {
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let mut hit = false;
+            'd: for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    if raw[yy * w + xx] {
+                        hit = true;
+                        break 'd;
+                    }
+                }
+            }
+            dil[y * w + x] = hit;
+        }
+    }
+    // 1px erode (3x3)
+    let mut closed = vec![false; n];
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        for x in 0..w {
+            if !dil[y * w + x] {
+                continue;
+            }
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let mut all_on = true;
+            'e: for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    if !dil[yy * w + xx] {
+                        all_on = false;
+                        break 'e;
+                    }
+                }
+            }
+            closed[y * w + x] = all_on;
+        }
+    }
+    closed
+}
+
+/// Closes isolated 1px breaks/pinholes inside separated ink outlines without fattening
+/// strokes or filling 2px white gaps between parallel cross-hatching lines.
+///
+/// Only fills a light pixel when at least one opposite neighbor pair (N+S, E+W, NW+SE,
+/// or NE+SW) is solidly dark ink AND at least 4 of its 8 neighbors are dark ink.
+pub(crate) fn close_small_ink_breaks_rgba(ink_rgba: &mut [u8], w: usize, h: usize) -> usize {
+    let n = w * h;
+    if w < 3 || h < 3 || ink_rgba.len() != n * 4 {
+        return 0;
+    }
+    let is_dark = |x: usize, y: usize, buf: &[u8]| -> bool {
+        let p = (y * w + x) * 4;
+        let lum = 0.299 * buf[p] as f32 + 0.587 * buf[p + 1] as f32 + 0.114 * buf[p + 2] as f32;
+        lum < 145.0
+    };
+    let src = ink_rgba.to_vec();
+    let mut closed = 0usize;
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            if is_dark(x, y, &src) {
+                continue;
+            }
+            let nw = is_dark(x - 1, y - 1, &src);
+            let nn = is_dark(x, y - 1, &src);
+            let ne = is_dark(x + 1, y - 1, &src);
+            let ww = is_dark(x - 1, y, &src);
+            let ee = is_dark(x + 1, y, &src);
+            let sw = is_dark(x - 1, y + 1, &src);
+            let ss = is_dark(x, y + 1, &src);
+            let se = is_dark(x + 1, y + 1, &src);
+            let bridged = (nn && ss) || (ww && ee) || (nw && se) || (ne && sw);
+            let count = [nw, nn, ne, ww, ee, sw, ss, se].into_iter().filter(|&b| b).count();
+            if bridged && count >= 4 {
+                let p = (y * w + x) * 4;
+                let mut sum = 0u32;
+                let mut cnt = 0u32;
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let (nx, ny) = ((x as i32 + dx) as usize, (y as i32 + dy) as usize);
+                        if is_dark(nx, ny, &src) {
+                            sum += src[(ny * w + nx) * 4] as u32;
+                            cnt += 1;
+                        }
+                    }
+                }
+                let v = (sum / cnt.max(1)).min(95) as u8;
+                ink_rgba[p] = v;
+                ink_rgba[p + 1] = v;
+                ink_rgba[p + 2] = v;
+                closed += 1;
+            }
+        }
+    }
+    closed
+}
+
+/// Consolidates similar minority palette swatches into the dominant swatch **within each
+/// ink-bounded region** (e.g. face skin, mushroom dot, coin face, letter stroke).
+///
+/// Unlike global palette merging, this keeps genuinely distinct shades alive elsewhere in
+/// the artwork while collapsing minor similar patches inside a single enclosed shape into
+/// one clean object — eliminating hairline abutting seams (like peach cheek seams).
+///
+/// Returns the number of region-local swatch remappings performed.
+pub(crate) fn consolidate_region_palettes(
+    flat_rgba: &mut [u8],
+    ink_rgba: &[u8],
+    w: usize,
+    h: usize,
+    colors: u32,
+) -> usize {
+    let n = w * h;
+    if n == 0 || flat_rgba.len() != n * 4 || ink_rgba.len() != n * 4 || colors < 3 {
+        return 0;
+    }
+
+    let params = trace::TraceParams {
+        mode: trace::Mode::Color,
+        palette: trace::Palette::Limited,
+        colors: colors.max(22),
+        ..trace::TraceParams::default()
+    };
+    let Ok(raster) = trace::Raster::new(w as u32, h as u32, flat_rgba.to_vec()) else {
+        return 0;
+    };
+    let mut q = trace::quantize(&raster, &params);
+    merge_dirty_ink_and_twin_swatches(&mut q);
+    let wall = close_ink_gaps_mask(ink_rgba, w, h, 175.0);
+    let before = q.labels.clone();
+    let remapped = consolidate_quantized_regions(&mut q, &wall, w, h, true);
+    if remapped > 0 {
+        for i in 0..n {
+            if wall[i] || q.labels[i] == before[i] {
+                continue;
+            }
+            let l = q.labels[i];
+            if l != TRANSPARENT && (l as usize) < q.palette.len() {
+                let c = q.palette[l as usize];
+                let p = i * 4;
+                flat_rgba[p] = c[0];
+                flat_rgba[p + 1] = c[1];
+                flat_rgba[p + 2] = c[2];
+            }
+        }
+    }
+    remapped
+}
+
+/// Regular single-layer variant of per-region palette consolidation using dark-neutral
+/// pixels inside `q` as region walls.
+pub(crate) fn consolidate_quantized_by_dark_walls(q: &mut Quantized, w: usize, h: usize) -> usize {
+    let n = w * h;
+    if n == 0 || q.labels.len() != n || q.palette.len() < 3 {
+        return 0;
+    }
+    let luma = |c: [u8; 3]| -> f64 { 0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64 };
+    let chroma = |c: [u8; 3]| -> u8 { c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]) };
+    let mut wall = vec![false; n];
+    for i in 0..n {
+        let l = q.labels[i];
+        if l == TRANSPARENT || (l as usize) >= q.palette.len() {
+            wall[i] = true;
+            continue;
+        }
+        let c = q.palette[l as usize];
+        wall[i] = luma(c) < 52.0 && chroma(c) <= 28;
+    }
+    consolidate_quantized_regions(q, &wall, w, h, false)
+}
+
+fn consolidate_quantized_regions(
+    q: &mut Quantized,
+    wall: &[bool],
+    w: usize,
+    h: usize,
+    allow_tiny_cross_hue: bool,
+) -> usize {
+    let n = w * h;
+    let k = q.palette.len();
+    if k < 2 || q.labels.len() != n || wall.len() != n {
+        return 0;
+    }
+
+    let area_scale = (n as f64 / (1472.0 * 1970.0)).clamp(0.15, 4.0);
+    let min_region_area = (36.0 * area_scale).round().max(16.0) as usize;
+    let max_tiny_region = (2_600.0 * area_scale).round() as usize;
+    // Skip giant open backgrounds covering >45% of the canvas so unrelated foreground objects
+    // that leak around the border are never flattened together.
+    let max_region_area = (n as f64 * 0.45).round() as usize;
+
+    let luma = |c: [u8; 3]| -> f64 { 0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64 };
+    let mut visited = vec![false; n];
+    let mut queue = VecDeque::new();
+    let mut region = Vec::new();
+    let mut counts = vec![0usize; k];
+    let mut remapped_pairs = 0usize;
+
+    for start in 0..n {
+        if visited[start] || wall[start] {
+            continue;
+        }
+        let start_lbl = q.labels[start];
+        if start_lbl == TRANSPARENT || (start_lbl as usize) >= k {
+            continue;
+        }
+        visited[start] = true;
+        region.clear();
+        counts.fill(0);
+        queue.push_back(start);
+
+        while let Some(i) = queue.pop_front() {
+            let l = q.labels[i];
+            region.push(i);
+            if l != TRANSPARENT && (l as usize) < k {
+                counts[l as usize] += 1;
+            }
+            let (x, y) = (i % w, i / w);
+            let nbrs = [
+                (x > 0).then(|| i - 1),
+                (x + 1 < w).then(|| i + 1),
+                (y > 0).then(|| i - w),
+                (y + 1 < h).then(|| i + w),
+            ];
+            for nb in nbrs.into_iter().flatten() {
+                if !visited[nb] && !wall[nb] {
+                    let nl = q.labels[nb];
+                    if nl != TRANSPARENT && (nl as usize) < k {
+                        visited[nb] = true;
+                        queue.push_back(nb);
+                    }
+                }
+            }
+        }
+
+        let area = region.len();
+        if area < min_region_area || area > max_region_area {
+            continue;
+        }
+
+        let mut active: Vec<(usize, usize)> = counts
+            .iter()
+            .enumerate()
+            .filter(|&(_, &cnt)| cnt > 0)
+            .map(|(idx, &cnt)| (idx, cnt))
+            .collect();
+        if active.len() < 2 {
+            continue;
+        }
+        active.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let is_tiny = area <= max_tiny_region;
+        let dom_top_share = active[0].1 as f64 / area as f64;
+        let mut remap: Vec<usize> = (0..k).collect();
+        let mut region_changed = false;
+
+        // Consider every minority swatch inside this region against larger dominant swatches.
+        for pos in 1..active.len() {
+            let (m_idx, m_cnt) = active[pos];
+            let m_rgb = q.palette[m_idx];
+            let m_lum = luma(m_rgb);
+            // Protect pure white specular highlights (eyes, nose shine, glove shine).
+            if m_lum >= 244.0 {
+                continue;
+            }
+            let m_share = m_cnt as f64 / area as f64;
+
+            let mut best_target: Option<(usize, f64)> = None;
+            for &(d_idx, d_cnt) in &active[..pos] {
+                // Only merge into a swatch already kept as a dominant representative (not dropped).
+                if remap[d_idx] != d_idx {
+                    continue;
+                }
+                // Dominant swatch must genuinely outweigh the minority swatch inside this region.
+                if d_cnt * 100 < m_cnt * 185 {
+                    continue;
+                }
+                let d_rgb = q.palette[d_idx];
+                let d_lum = luma(d_rgb);
+                let dist = rgb_dist(
+                    [m_rgb[0] as f64, m_rgb[1] as f64, m_rgb[2] as f64],
+                    [d_rgb[0] as f64, d_rgb[1] as f64, d_rgb[2] as f64],
+                );
+                let dlum = (m_lum - d_lum).abs();
+
+                // Rule 1: Very similar shade (e.g. peach cheek A/B, yellow twins) — unify!
+                let close_shade = dist <= 40.0 && m_share <= 0.30 && dlum <= 28.0;
+                // Rule 2: Same-hue minor shading band (e.g. cheek/nose #f7d8cd<->#f2c4a1 dlum=18.3,
+                // mushroom dot #d64664<->#9d324b dlum=31.6) — keeps darker coin rims (dlum>=64) intact.
+                let same_hue_minor = m_share <= 0.28
+                    && dist <= 72.0
+                    && dlum <= 40.0
+                    && same_hue_family(m_rgb, d_rgb, 15.0);
+                // Rule 3: On small enclosed shapes (e.g. sparkle star, single letter), snap tiny
+                // foreign color bleeds (<= 14%) into a clear dominant (>= 62%) fill, but never
+                // merge opposite-hue metallic silver into warm peach/orange (dh ~176°).
+                let tiny_bleed = allow_tiny_cross_hue
+                    && is_tiny
+                    && d_idx == active[0].0
+                    && dom_top_share >= 0.62
+                    && m_share <= 0.14
+                    && (dist <= 48.0
+                        || (dist <= 75.0 && same_hue_family(m_rgb, d_rgb, 24.0)));
+
+                if (close_shade || same_hue_minor || tiny_bleed)
+                    && best_target.map_or(true, |(_, bd)| dist < bd)
+                {
+                    best_target = Some((d_idx, dist));
+                }
+            }
+
+            if let Some((target, _)) = best_target {
+                remap[m_idx] = target;
+                region_changed = true;
+                remapped_pairs += 1;
+            }
+        }
+
+        if region_changed {
+            for &idx in &region {
+                let l = q.labels[idx];
+                if l != TRANSPARENT && (l as usize) < k {
+                    let nl = remap[l as usize] as u16;
+                    if nl != l {
+                        q.labels[idx] = nl;
+                    }
+                }
+            }
+        }
+    }
+
+    remapped_pairs
+}
+
+/// Applies an edge-preserving 3×3 majority mode smoothing pass strictly inside closed ink
+/// walls, eliminating ragged 1–2px sawtooth jaggies on flat fills and highlight contours
+/// without blurring across outlines or losing pure white specular dots.
+pub(crate) fn smooth_region_labels_inside_walls(
+    flat_rgba: &mut [u8],
+    ink_rgba: &[u8],
+    w: usize,
+    h: usize,
+    colors: u32,
+) -> usize {
+    let n = w * h;
+    if w < 3 || h < 3 || flat_rgba.len() != n * 4 || ink_rgba.len() != n * 4 || colors < 3 {
+        return 0;
+    }
+    let params = trace::TraceParams {
+        mode: trace::Mode::Color,
+        palette: trace::Palette::Limited,
+        colors: colors.max(22),
+        ..trace::TraceParams::default()
+    };
+    let Ok(raster) = trace::Raster::new(w as u32, h as u32, flat_rgba.to_vec()) else {
+        return 0;
+    };
+    let q = trace::quantize(&raster, &params);
+    let wall = close_ink_gaps_mask(ink_rgba, w, h, 175.0);
+    let k = q.palette.len();
+    let luma = |c: [u8; 3]| -> f64 { 0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64 };
+
+    let mut changed = 0usize;
+    let mut updates: Vec<(usize, [u8; 3])> = Vec::new();
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let i = y * w + x;
+            if wall[i] {
+                continue;
+            }
+            let cur = q.labels[i];
+            if cur == TRANSPARENT || (cur as usize) >= k {
+                continue;
+            }
+            // Never erode pure white specular highlights.
+            if luma(q.palette[cur as usize]) >= 244.0 {
+                continue;
+            }
+            let mut votes: [(u16, u8); 9] = [(TRANSPARENT, 0); 9];
+            let mut vlen = 0usize;
+            let mut non_wall = 0u8;
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let ni = ((y as i32 + dy) as usize) * w + ((x as i32 + dx) as usize);
+                    if wall[ni] {
+                        continue;
+                    }
+                    let nl = q.labels[ni];
+                    if nl == TRANSPARENT || (nl as usize) >= k {
+                        continue;
+                    }
+                    non_wall += 1;
+                    if let Some(slot) = votes[..vlen].iter_mut().find(|(lbl, _)| *lbl == nl) {
+                        slot.1 += 1;
+                    } else if vlen < votes.len() {
+                        votes[vlen] = (nl, 1);
+                        vlen += 1;
+                    }
+                }
+            }
+            if non_wall < 6 {
+                continue;
+            }
+            let Some(&(best_lbl, best_cnt)) = votes[..vlen].iter().max_by_key(|(_, c)| *c) else {
+                continue;
+            };
+            // Strict super-majority required so real edges & curves stay sharp.
+            if best_lbl != cur && best_cnt >= 6 && (best_cnt as u16) * 10 >= (non_wall as u16) * 7 {
+                updates.push((i, q.palette[best_lbl as usize]));
+            }
+        }
+    }
+    for (i, rgb) in updates {
+        let p = i * 4;
+        flat_rgba[p] = rgb[0];
+        flat_rgba[p + 1] = rgb[1];
+        flat_rgba[p + 2] = rgb[2];
+        changed += 1;
+    }
+    changed
+}
+
 #[inline]
 fn same_hue_family(a: [u8; 3], b: [u8; 3], max_deg: f64) -> bool {
     let hue = |c: [u8; 3]| -> Option<f64> {
@@ -700,5 +1146,129 @@ mod tests {
         // Pure white highlight MUST remain white!
         let pw = (32 * w + 32) * 4;
         assert_eq!(&flat[pw..pw + 3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn closes_1px_ink_pinhole_without_filling_wide_gap() {
+        let (w, h) = (16usize, 16usize);
+        let mut ink = vec![255u8; w * h * 4];
+        // Horizontal thick stroke with a 1px pinhole at (8, 5)
+        for y in 4..=6 {
+            for x in 2..14 {
+                if x == 8 && y == 5 {
+                    continue;
+                }
+                let p = (y * w + x) * 4;
+                ink[p] = 0;
+                ink[p + 1] = 0;
+                ink[p + 2] = 0;
+            }
+        }
+        // Two parallel horizontal lines separated by a 2px white gap (y=11..=12)
+        for x in 2..14 {
+            for y in [10usize, 13usize] {
+                let p = (y * w + x) * 4;
+                ink[p] = 0;
+                ink[p + 1] = 0;
+                ink[p + 2] = 0;
+            }
+        }
+        let closed = close_small_ink_breaks_rgba(&mut ink, w, h);
+        assert_eq!(closed, 1, "only the 1px pinhole should close");
+        let ph = (5 * w + 8) * 4;
+        assert!(ink[ph] < 100, "pinhole should be sealed");
+        let pg = (11 * w + 8) * 4;
+        assert_eq!(ink[pg], 255, "2px gap between parallel lines must stay open");
+    }
+
+    #[test]
+    fn consolidates_minor_similar_cheek_shade_per_region_only() {
+        let (w, h) = (64usize, 64usize);
+        let mut flat = vec![255u8; w * h * 4];
+        let mut ink = vec![255u8; w * h * 4];
+        // Ink box around left cell (face: x=2..30, y=2..62) and right cell (shirt: x=34..62, y=2..62)
+        // Plus a 1px gap in the middle wall to verify morphological closing seals it!
+        for y in 0..h {
+            for x in 0..w {
+                let p = (y * w + x) * 4;
+                let on_border = x < 2 || x >= w - 2 || y < 2 || y >= h - 2 || (x >= 30 && x <= 33 && y != 30);
+                if on_border {
+                    ink[p] = 0;
+                    ink[p + 1] = 0;
+                    ink[p + 2] = 0;
+                }
+                if x >= 2 && x < 30 && y >= 2 && y < h - 2 {
+                    // Dominant warm peach face (#f3c6a2)
+                    flat[p] = 243;
+                    flat[p + 1] = 198;
+                    flat[p + 2] = 162;
+                }
+                if x >= 34 && x < w - 2 && y >= 2 && y < h - 2 {
+                    // Right cell intentionally dominated by pale blush (#e8ae8c) — must NOT be overwritten by left cell!
+                    flat[p] = 232;
+                    flat[p + 1] = 174;
+                    flat[p + 2] = 140;
+                }
+            }
+        }
+        // Minority slightly darker peach patch on cheek (x=6..14, y=10..26) — ~8% of face cell, touching border
+        for y in 10..26 {
+            for x in 6..14 {
+                let p = (y * w + x) * 4;
+                flat[p] = 232;
+                flat[p + 1] = 174;
+                flat[p + 2] = 140;
+            }
+        }
+        // Pure white eye highlight inside face cell (x=20..25, y=20..25) — must remain white!
+        for y in 20..25 {
+            for x in 20..25 {
+                let p = (y * w + x) * 4;
+                flat[p] = 255;
+                flat[p + 1] = 255;
+                flat[p + 2] = 255;
+            }
+        }
+
+        let remapped = consolidate_region_palettes(&mut flat, &ink, w, h, 8);
+        assert!(remapped >= 1, "expected minor cheek shade consolidated, got {remapped}");
+        // Cheek patch unified to dominant warm peach
+        let p_cheek = (18 * w + 10) * 4;
+        assert_eq!(&flat[p_cheek..p_cheek + 3], &[243, 198, 162]);
+        // Right cell (separate ink region) keeps its own dominant #e8ae8c!
+        let p_right = (30 * w + 48) * 4;
+        assert_eq!(&flat[p_right..p_right + 3], &[232, 174, 140]);
+        // White highlight stays pure white
+        let p_white = (22 * w + 22) * 4;
+        assert_eq!(&flat[p_white..p_white + 3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn smooth_region_labels_removes_1px_jag_inside_wall() {
+        let (w, h) = (24usize, 24usize);
+        let mut flat = vec![200u8; w * h * 4];
+        let mut ink = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let p = (y * w + x) * 4;
+                flat[p] = 240;
+                flat[p + 1] = 180;
+                flat[p + 2] = 80;
+                flat[p + 3] = 255;
+                if x == 0 || x == w - 1 || y == 0 || y == h - 1 {
+                    ink[p] = 0;
+                    ink[p + 1] = 0;
+                    ink[p + 2] = 0;
+                }
+            }
+        }
+        // Single ragged dark-gold jag pixel at (10, 10) surrounded by 8 uniform gold neighbors
+        let pj = (10 * w + 10) * 4;
+        flat[pj] = 180;
+        flat[pj + 1] = 110;
+        flat[pj + 2] = 40;
+        let changed = smooth_region_labels_inside_walls(&mut flat, &ink, w, h, 8);
+        assert_eq!(changed, 1);
+        assert_eq!(&flat[pj..pj + 3], &[240, 180, 80]);
     }
 }
