@@ -116,6 +116,17 @@ pub(super) fn apply_ai_enhance(
                 w = res.width;
                 h = res.height;
                 ran_pixel_ai = true;
+                // Clean upscale halos BEFORE 2-layer ink stripping so stripped outlines are never mistaken for halos.
+                let fixed = crate::tracer_client::dehalo_before_trace(
+                    &mut rgba,
+                    w,
+                    h,
+                    Some((&orig_rgba, orig_w, orig_h)),
+                );
+                if fixed > 0 {
+                    active_parts.push(format!("De-Halo ({fixed} px)"));
+                }
+                ran_pixel_ai = false;
             }
             if plan.separate_ink_flat {
                 let sep = enhancer
@@ -131,7 +142,6 @@ pub(super) fn apply_ai_enhance(
                 ink_rgba = Some(sep.ink_rgba);
                 w = sep.width;
                 h = sep.height;
-                ran_pixel_ai = true;
             } else if let Some(vk) = plan.refine_raster {
                 let res = enhancer
                     .enhance_rgba(&rgba, w, h, vk)
