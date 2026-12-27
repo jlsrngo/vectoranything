@@ -4,11 +4,16 @@
 
 mod bg;
 mod cleanup;
+mod clipen_bridge;
 mod font_curves;
 mod paint;
 mod svg;
 mod text_curves;
 
+pub use clipen_bridge::{
+    CLIPEN_PIPE_GBNF, ClipenEvalResult, eval_clipen_dsl, find_clipen_binary,
+    shift_clipen_at_coords, validate_clipen_gbnf,
+};
 pub use font_curves::{
     CLOSEST_MIN_PIXEL_IOU, CURVE_MIN_PIXEL_IOU, FontStyleHint, LocalFontFace, MatchedCurveText,
     OcrMatchMode, discover_local_fonts, extract_source_text_mask, extract_text_outline_commands,
