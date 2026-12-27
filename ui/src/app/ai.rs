@@ -115,7 +115,6 @@ pub(super) fn apply_ai_enhance(
                 rgba = res.rgba;
                 w = res.width;
                 h = res.height;
-                ran_pixel_ai = true;
                 // Clean upscale halos BEFORE 2-layer ink stripping so stripped outlines are never mistaken for halos.
                 let fixed = crate::tracer_client::dehalo_before_trace(
                     &mut rgba,
