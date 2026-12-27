@@ -167,7 +167,8 @@ pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height:
     let has = |k: ModelKind| enhancer.model_path(k).is_file();
 
     let max_dim = width.max(height);
-    let has_inkflat = has(ModelKind::InkFlat);
+    let has_restore1x = has(ModelKind::Restore1x);
+    let has_inkflat = has_restore1x || has(ModelKind::InkFlat);
     let has_pathref = has(ModelKind::PathRefiner);
     let has_vref = has(ModelKind::VectorRefine);
 
@@ -254,7 +255,12 @@ pub fn separate_ink_flat_hybrid(
     height: u32,
     plan: SmartPlan,
 ) -> Result<SeparatedLayers, EnhanceError> {
-    let model_path = enhancer.model_path(ModelKind::InkFlat);
+    let restore_path = enhancer.model_path(ModelKind::Restore1x);
+    let model_path = if restore_path.is_file() {
+        restore_path
+    } else {
+        enhancer.model_path(ModelKind::InkFlat)
+    };
     if !model_path.is_file() {
         return Err(EnhanceError::ModelMissing(model_path));
     }
