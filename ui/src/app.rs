@@ -1,6 +1,9 @@
 use crate::samples::SampleKind;
 use crate::theme;
-use crate::tracer_client::{ColorMerge, Preset, TraceOutput, TraceSettings, TracerClient, UiMode, target_dimensions};
+use crate::tracer_client::{
+    ColorMerge, Preset, TraceOutput, TraceSettings, TracerClient, UiMode, format_hex,
+    paint_and_weld_at, parse_hex, pick_color_at, target_dimensions,
+};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
@@ -124,6 +127,22 @@ struct TraceResultState {
     filename: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanvasTool {
+    None,
+    Eyedropper,
+    PaintWeld,
+}
+
+struct EditableLayers {
+    flat_rgba: Vec<u8>,
+    ink_rgba: Option<Vec<u8>>,
+    ink_threshold: u8,
+    use_gradients: Option<bool>,
+    width: u32,
+    height: u32,
+}
+
 pub struct VectorAnythingApp {
     tracer: Arc<dyn TracerClient>,
     focus_handle: FocusHandle,
@@ -141,6 +160,10 @@ pub struct VectorAnythingApp {
     compare_pos: f32,
     compare_dragging: bool,
     zoom: f32,
+    canvas_tool: CanvasTool,
+    picked_color: Option<String>,
+    editable_layers: Option<EditableLayers>,
+    edit_undo_stack: Vec<Vec<u8>>,
     result: Option<TraceResultState>,
     tracing: bool,
     tracing_ai: bool,
@@ -154,7 +177,9 @@ pub struct VectorAnythingApp {
     toasts: Vec<ToastMsg>,
     toast_seq: u64,
     last_artboard_origin_x: f32,
+    last_artboard_origin_y: f32,
     last_artboard_width: f32,
+    last_artboard_height: f32,
 
     color_slider: Entity<SliderState>,
     threshold_slider: Entity<SliderState>,
@@ -261,6 +286,10 @@ impl VectorAnythingApp {
             compare_pos: 0.5,
             compare_dragging: false,
             zoom: 1.0,
+            canvas_tool: CanvasTool::None,
+            picked_color: None,
+            editable_layers: None,
+            edit_undo_stack: Vec::new(),
             result: None,
             tracing: false,
             tracing_ai: false,
@@ -274,7 +303,9 @@ impl VectorAnythingApp {
             toasts: Vec::new(),
             toast_seq: 0,
             last_artboard_origin_x: 0.0,
+            last_artboard_origin_y: 0.0,
             last_artboard_width: 1.0,
+            last_artboard_height: 1.0,
             color_slider,
             threshold_slider,
             detail_slider,
@@ -644,6 +675,9 @@ impl VectorAnythingApp {
         self.compare_pos = 0.5;
         self.compare_dragging = false;
         self.zoom = 1.0;
+        self.canvas_tool = CanvasTool::None;
+        self.editable_layers = None;
+        self.edit_undo_stack.clear();
         self.copied_svg = false;
         self.schedule_trace(0, cx);
         cx.notify();
@@ -654,6 +688,9 @@ impl VectorAnythingApp {
         self.source_seq += 1;
         self.ai_cache = None;
         self.ai_last_info = None;
+        self.editable_layers = None;
+        self.edit_undo_stack.clear();
+        self.canvas_tool = CanvasTool::None;
         self.source = None;
         self.result = None;
         self.trace_error = None;
@@ -830,6 +867,14 @@ impl VectorAnythingApp {
                         Some(ref ink) => tracer.trace_separated(&rgba, ink, w, h, eff_settings, ink_threshold)?,
                         None => tracer.trace(&rgba, w, h, eff_settings)?,
                     };
+                    let editable = EditableLayers {
+                        flat_rgba: rgba,
+                        ink_rgba,
+                        ink_threshold,
+                        use_gradients,
+                        width: w,
+                        height: h,
+                    };
                     let rendered =
                         Image::from_bytes(ImageFormat::Svg, output.svg.as_bytes().to_vec())
                             .to_image_data(renderer)
@@ -842,9 +887,10 @@ impl VectorAnythingApp {
                             u64,
                             Option<AiEnhanceResult>,
                             Option<String>,
+                            EditableLayers,
                         ),
                         String,
-                    >((output, rendered, elapsed_ms, new_cache, ai_info))
+                    >((output, rendered, elapsed_ms, new_cache, ai_info, editable))
                 })
                 .await;
 
@@ -855,7 +901,7 @@ impl VectorAnythingApp {
                 app.tracing = false;
                 app.tracing_ai = false;
                 match bg_result {
-                    Ok((output, image, elapsed_ms, new_cache, ai_info)) => {
+                    Ok((output, image, elapsed_ms, new_cache, ai_info, editable)) => {
                         if let Some(res) = new_cache {
                             app.ai_cache = Some(AiCache {
                                 source_seq,
@@ -871,6 +917,8 @@ impl VectorAnythingApp {
                                 info: res.info,
                             });
                         }
+                        app.editable_layers = Some(editable);
+                        app.edit_undo_stack.clear();
                         app.ai_last_info = ai_info;
                         app.trace_error = None;
                         app.result = Some(TraceResultState {
@@ -883,6 +931,177 @@ impl VectorAnythingApp {
                     Err(msg) => {
                         app.result = None;
                         app.trace_error = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_artboard_paint_click(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        if self.tracing {
+            return;
+        }
+        let Some(layers) = self.editable_layers.as_mut() else {
+            return;
+        };
+        if self.last_artboard_width <= 1.0 || self.last_artboard_height <= 1.0 {
+            return;
+        }
+        let u = ((x - self.last_artboard_origin_x) / self.last_artboard_width).clamp(0.0, 0.9999);
+        let v = ((y - self.last_artboard_origin_y) / self.last_artboard_height).clamp(0.0, 0.9999);
+        let px = (u * layers.width as f32) as u32;
+        let py = (v * layers.height as f32) as u32;
+
+        match self.canvas_tool {
+            CanvasTool::None => {}
+            CanvasTool::Eyedropper => {
+                if let Some(rgb) = pick_color_at(
+                    &layers.flat_rgba,
+                    layers.ink_rgba.as_deref(),
+                    layers.width,
+                    layers.height,
+                    px,
+                    py,
+                ) {
+                    let hex = format_hex(rgb);
+                    self.picked_color = Some(hex.clone());
+                    self.canvas_tool = CanvasTool::PaintWeld;
+                    self.push_toast(
+                        format!("Warna {hex} diambil — klik objek lain untuk cat & auto-weld"),
+                        ToastKind::Ok,
+                        2200,
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
+            CanvasTool::PaintWeld => {
+                let Some(hex) = self.picked_color.clone() else {
+                    self.canvas_tool = CanvasTool::Eyedropper;
+                    self.push_toast("Ambil warna dulu pakai Pipet atau klik palet di bawah", ToastKind::Error, 2200, cx);
+                    cx.notify();
+                    return;
+                };
+                let Some(target_rgb) = parse_hex(&hex) else {
+                    return;
+                };
+                let prev_flat = layers.flat_rgba.clone();
+                let painted = paint_and_weld_at(
+                    &mut layers.flat_rgba,
+                    layers.ink_rgba.as_deref(),
+                    layers.width,
+                    layers.height,
+                    px,
+                    py,
+                    target_rgb,
+                    34.0,
+                );
+                if painted == 0 {
+                    self.push_toast("Tidak ada area yang berubah (garis tinta atau warna sudah sama)", ToastKind::Ok, 1800, cx);
+                    return;
+                }
+                if self.edit_undo_stack.len() >= 10 {
+                    self.edit_undo_stack.remove(0);
+                }
+                self.edit_undo_stack.push(prev_flat);
+                let prev_shapes = self.result.as_ref().map(|r| r.output.shapes).unwrap_or(0);
+                self.retrace_edited_layers(Some((hex, prev_shapes)), cx);
+            }
+        }
+    }
+
+    fn undo_paint(&mut self, cx: &mut Context<Self>) {
+        if self.tracing {
+            return;
+        }
+        let Some(prev_flat) = self.edit_undo_stack.pop() else {
+            return;
+        };
+        if let Some(layers) = self.editable_layers.as_mut() {
+            layers.flat_rgba = prev_flat;
+        }
+        self.retrace_edited_layers(None, cx);
+    }
+
+    fn retrace_edited_layers(
+        &mut self,
+        paint_toast: Option<(String, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(src) = &self.source else {
+            return;
+        };
+        let Some(layers) = &self.editable_layers else {
+            return;
+        };
+        self.trace_seq += 1;
+        let seq = self.trace_seq;
+        self.tracing = true;
+        self.tracing_ai = false;
+        self.trace_error = None;
+        let flat = layers.flat_rgba.clone();
+        let ink = layers.ink_rgba.clone();
+        let ink_thr = layers.ink_threshold;
+        let mut eff_settings = self.settings;
+        if let Some(g) = layers.use_gradients {
+            eff_settings.gradients = g;
+        }
+        let (w, h) = (layers.width, layers.height);
+        let export_base = src.export_base.clone();
+        let tracer = self.tracer.clone();
+        let renderer: SvgRenderer = cx.svg_renderer();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let bg_result = cx
+                .background_executor()
+                .spawn(async move {
+                    let started = Instant::now();
+                    let output = tracer.trace_raw(&flat, ink.as_deref(), w, h, eff_settings, ink_thr)?;
+                    let rendered =
+                        Image::from_bytes(ImageFormat::Svg, output.svg.as_bytes().to_vec())
+                            .to_image_data(renderer)
+                            .map_err(|_| "Hasil SVG tidak bisa dirender.".to_string())?;
+                    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+                    Ok::<(TraceOutput, Arc<RenderImage>, u64), String>((output, rendered, elapsed_ms))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if seq != app.trace_seq || app.source.is_none() {
+                    return;
+                }
+                app.tracing = false;
+                match bg_result {
+                    Ok((output, image, elapsed_ms)) => {
+                        let new_shapes = output.shapes;
+                        app.result = Some(TraceResultState {
+                            output,
+                            image,
+                            elapsed_ms,
+                            filename: format!("vectoranything-{export_base}.svg"),
+                        });
+                        match paint_toast {
+                            Some((hex, old_shapes)) if old_shapes > 0 => {
+                                app.push_toast(
+                                    format!("Dicat {hex} & auto-weld: {old_shapes} → {new_shapes} objek"),
+                                    ToastKind::Ok,
+                                    2400,
+                                    cx,
+                                );
+                            }
+                            Some((hex, _)) => {
+                                app.push_toast(format!("Dicat {hex} & di-weld"), ToastKind::Ok, 2000, cx);
+                            }
+                            None => {
+                                app.push_toast("Perubahan cat dibatalkan", ToastKind::Ok, 1600, cx);
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        app.push_toast(msg, ToastKind::Error, 2600, cx);
                     }
                 }
                 cx.notify();
@@ -2347,6 +2566,103 @@ impl VectorAnythingApp {
             )
             .child(
                 div()
+                    .p(px(3.))
+                    .rounded(px(11.))
+                    .bg(theme::dark_surface())
+                    .border_1()
+                    .border_color(theme::dark_line())
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child({
+                        let active = self.canvas_tool == CanvasTool::Eyedropper;
+                        div()
+                            .id("tool-pipet")
+                            .cursor_pointer()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .bg(if active { theme::orange() } else { rgba(0x00000000) })
+                            .text_size(px(11.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(if active { theme::orange_ink() } else { theme::dark_muted() })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.view = ViewMode::Vector;
+                                this.canvas_tool = if this.canvas_tool == CanvasTool::Eyedropper {
+                                    CanvasTool::None
+                                } else {
+                                    CanvasTool::Eyedropper
+                                };
+                                cx.notify();
+                            }))
+                            .child("Pipet")
+                    })
+                    .child({
+                        let active = self.canvas_tool == CanvasTool::PaintWeld;
+                        let dot_color = self
+                            .picked_color
+                            .as_deref()
+                            .map(parse_hex_color)
+                            .unwrap_or_else(theme::dark_muted);
+                        div()
+                            .id("tool-paint-weld")
+                            .cursor_pointer()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .bg(if active { theme::orange() } else { rgba(0x00000000) })
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(11.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(if active { theme::orange_ink() } else { theme::dark_muted() })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.view = ViewMode::Vector;
+                                if this.canvas_tool == CanvasTool::PaintWeld {
+                                    this.canvas_tool = CanvasTool::None;
+                                } else if this.picked_color.is_some() {
+                                    this.canvas_tool = CanvasTool::PaintWeld;
+                                } else {
+                                    this.canvas_tool = CanvasTool::Eyedropper;
+                                    this.push_toast(
+                                        "Pilih warna dulu (klik objek di kanvas atau palet di bawah)",
+                                        ToastKind::Ok,
+                                        2000,
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size(px(10.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if active { theme::ink() } else { rgba(0xf4f0e655) })
+                                    .bg(dot_color),
+                            )
+                            .child("Cat & Weld")
+                    })
+                    .when(!self.edit_undo_stack.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("tool-undo-paint")
+                                .cursor_pointer()
+                                .px(px(9.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .hover(|s| s.bg(rgba(0xf4f0e61a)))
+                                .text_size(px(11.))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme::paper())
+                                .on_click(cx.listener(|this, _, _, cx| this.undo_paint(cx)))
+                                .child("Undo"),
+                        )
+                    }),
+            )
+            .child(
+                div()
                     .flex()
                     .items_center()
                     .gap(px(9.))
@@ -2503,14 +2819,22 @@ impl VectorAnythingApp {
         };
         let board_w = (fit_w * self.zoom).floor().max(20.0);
         let board_h = (fit_h * self.zoom).floor().max(20.0);
-        // Track horizontal artboard origin inside viewport so compare-drag maps accurately.
+        // Track artboard bounds inside viewport so compare-drag and paint/pick map accurately.
         self.last_artboard_origin_x = SIDEBAR_WIDTH + ((stage_w - board_w) / 2.0).max(STAGE_PADDING);
+        self.last_artboard_origin_y = TITLEBAR_HEIGHT
+            + TOPBAR_HEIGHT
+            + TOOLBAR_HEIGHT
+            + ((stage_h - board_h) / 2.0).max(STAGE_PADDING);
         self.last_artboard_width = board_w;
+        self.last_artboard_height = board_h;
 
         let orig_img = src.preview.clone();
         let vec_img = self.result.as_ref().map(|r| r.image.clone());
         let show_veil = self.tracing && self.result.is_none() && self.trace_error.is_none();
         let compare_mode = self.view == ViewMode::Compare && vec_img.is_some();
+        let paint_mode = self.view == ViewMode::Vector
+            && vec_img.is_some()
+            && self.canvas_tool != CanvasTool::None;
         let split_x = (board_w * self.compare_pos).round();
 
         let backdrop_bg = match self.backdrop {
@@ -2528,7 +2852,7 @@ impl VectorAnythingApp {
             .rounded(px(4.))
             .overflow_hidden()
             .border_1()
-            .border_color(theme::dark_line())
+            .border_color(if paint_mode { theme::orange() } else { theme::dark_line() })
             .bg(backdrop_bg);
 
         if compare_mode {
@@ -2537,6 +2861,17 @@ impl VectorAnythingApp {
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                     this.compare_dragging = true;
                     this.update_compare_from_x(f32::from(ev.position.x), cx);
+                }),
+            );
+        } else if paint_mode {
+            artboard = artboard.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.handle_artboard_paint_click(
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        cx,
+                    );
                 }),
             );
         }
@@ -2815,6 +3150,11 @@ impl VectorAnythingApp {
             }
             for (idx, sw) in res.output.palette.iter().take(18).enumerate() {
                 let hex = sw.hex.clone();
+                let is_picked = self
+                    .picked_color
+                    .as_deref()
+                    .map(|p| p.eq_ignore_ascii_case(&hex))
+                    .unwrap_or(false);
                 let color = parse_hex_color(&hex);
                 items.push(
                     div()
@@ -2823,17 +3163,26 @@ impl VectorAnythingApp {
                         .size(px(22.))
                         .rounded_full()
                         .border_2()
-                        .border_color(rgba(0xf4f0e633))
+                        .border_color(if is_picked {
+                            theme::orange()
+                        } else {
+                            rgba(0xf4f0e633)
+                        })
                         .hover(|s| s.border_color(theme::paper()))
                         .bg(color)
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.picked_color = Some(hex.clone());
+                            if this.canvas_tool == CanvasTool::Eyedropper {
+                                this.canvas_tool = CanvasTool::PaintWeld;
+                            }
                             cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
                             this.push_toast(
-                                format!("Warna {hex} disalin"),
+                                format!("Warna {hex} dipilih & disalin (klik 'Cat & Weld' untuk tuang)"),
                                 ToastKind::Ok,
-                                1800,
+                                2000,
                                 cx,
                             );
+                            cx.notify();
                         }))
                         .into_any_element(),
                 );

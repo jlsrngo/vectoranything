@@ -1,8 +1,14 @@
 #[cfg(feature = "engine")]
-pub use tracer::{ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, target_dimensions};
+pub use tracer::{
+    ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, format_hex,
+    paint_and_weld_at, parse_hex, pick_color_at, target_dimensions,
+};
 
 #[cfg(not(feature = "engine"))]
-pub use stub_types::{ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, target_dimensions};
+pub use stub_types::{
+    ColorMerge, PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, format_hex,
+    paint_and_weld_at, parse_hex, pick_color_at, target_dimensions,
+};
 
 #[cfg(not(feature = "engine"))]
 mod stub_types {
@@ -183,6 +189,46 @@ mod stub_types {
     pub fn target_dimensions(nw: u32, nh: u32, _detail: u32) -> (u32, u32) {
         (nw.min(800), nh.min(800))
     }
+
+    pub fn parse_hex(hex: &str) -> Option<[u8; 3]> {
+        let h = hex.trim().trim_start_matches('#');
+        if h.len() != 6 {
+            return None;
+        }
+        Some([
+            u8::from_str_radix(&h[0..2], 16).ok()?,
+            u8::from_str_radix(&h[2..4], 16).ok()?,
+            u8::from_str_radix(&h[4..6], 16).ok()?,
+        ])
+    }
+
+    pub fn format_hex(rgb: [u8; 3]) -> String {
+        format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+    }
+
+    pub fn pick_color_at(
+        _flat_rgba: &[u8],
+        _ink_rgba: Option<&[u8]>,
+        _width: u32,
+        _height: u32,
+        _x: u32,
+        _y: u32,
+    ) -> Option<[u8; 3]> {
+        None
+    }
+
+    pub fn paint_and_weld_at(
+        _flat_rgba: &mut [u8],
+        _ink_rgba: Option<&[u8]>,
+        _width: u32,
+        _height: u32,
+        _x: u32,
+        _y: u32,
+        _target_rgb: [u8; 3],
+        _tolerance: f32,
+    ) -> usize {
+        0
+    }
 }
 
 pub trait TracerClient: Send + Sync {
@@ -198,6 +244,18 @@ pub trait TracerClient: Send + Sync {
         &self,
         flat_rgba: &[u8],
         _ink_rgba: &[u8],
+        width: u32,
+        height: u32,
+        settings: TraceSettings,
+        _ink_threshold: u8,
+    ) -> Result<TraceOutput, String> {
+        self.trace(flat_rgba, width, height, settings)
+    }
+
+    fn trace_raw(
+        &self,
+        flat_rgba: &[u8],
+        _ink_rgba: Option<&[u8]>,
         width: u32,
         height: u32,
         settings: TraceSettings,
@@ -232,6 +290,18 @@ impl TracerClient for RealTracer {
         ink_threshold: u8,
     ) -> Result<TraceOutput, String> {
         tracer::trace_separated_layers(flat_rgba, ink_rgba, width, height, settings, ink_threshold)
+    }
+
+    fn trace_raw(
+        &self,
+        flat_rgba: &[u8],
+        ink_rgba: Option<&[u8]>,
+        width: u32,
+        height: u32,
+        settings: TraceSettings,
+        ink_threshold: u8,
+    ) -> Result<TraceOutput, String> {
+        tracer::trace_raw_layers(flat_rgba, ink_rgba, width, height, settings, ink_threshold)
     }
 }
 
