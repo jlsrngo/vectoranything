@@ -11,15 +11,22 @@
 //! Without the `onnx` feature (or when model files are missing), callers get a
 //! clean error and can transparently fall back to deterministic `core/tracer`.
 
+pub mod font_match;
 pub mod models;
+pub mod ocr_det;
 pub mod smart;
 pub mod tile;
 
 use std::path::{Path, PathBuf};
 
+pub use font_match::{
+    FontCandidate, FontCategory, FontProfile, GateRejection, GateReport, MIN_PIXEL_IOU,
+    pixel_iou, verify_three_gates,
+};
 pub use models::{
     ModelKind, ModelStatus, default_models_dir, discover_custom_models, inspect_models, sha256_file,
 };
+pub use ocr_det::{OcrLine, TextBbox, crop_rgba_bbox, decode_ctc, detect_and_read_text, extract_text_boxes};
 pub use smart::{
     ImageProfile, SeparatedLayers, SmartPlan, inspect_image_profile, plan_smart_pipeline,
     separate_ink_flat_hybrid,

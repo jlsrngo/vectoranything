@@ -6,8 +6,10 @@ mod bg;
 mod cleanup;
 mod paint;
 mod svg;
+mod text_curves;
 
 pub use paint::{format_hex, paint_and_weld_at, parse_hex, pick_color_at};
+pub use text_curves::{CurveCmd, TextCurvePath, append_text_curves_to_svg, render_text_curves_group};
 
 /// Cleans upscale-introduced bright overshoots, dark fringes, and `A <-> B` edge
 /// bleeds before tracing or OCR without hardcoded color lists.
