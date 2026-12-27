@@ -8,3 +8,4 @@ description = "VectorAnything raster-to-SVG tracing backend"
 [dependencies]
 geom = { path = "../geom" }
 trace = { path = "../trace" }
+ttf-parser = "0.25"
