@@ -294,14 +294,14 @@ pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height:
     } else if !p.is_flat_art && !p.has_dark_ink {
         // Natural photo: keep skin/foliage realistic; lift only visibly dull shots.
         if p.mean_sat < 0.28 { 1.06 } else { 1.00 }
-    } else if p.mean_sat >= 0.56 || p.high_sat_ratio >= 0.50 {
-        1.00 // already vibrant/neon: never over-saturate
-    } else if p.mean_sat >= 0.42 {
-        1.12
-    } else if p.mean_sat >= 0.24 {
-        1.18 // proven sweet spot for comic/poster illustrations
+    } else if p.mean_sat >= 0.50 || p.high_sat_ratio >= 0.45 {
+        1.00 // already vibrant: preserve exact gold/amber/skin hues without orange shift
+    } else if p.mean_sat >= 0.36 {
+        1.10
+    } else if p.mean_sat >= 0.22 {
+        1.16 // gentle lift for muted/washed comic posters
     } else {
-        1.22
+        1.20
     };
 
     // 9. Algorithmic palette count, ColorMerge level (0=Ringan, 1=Sedang, 2=Maksimal), and smoothing.

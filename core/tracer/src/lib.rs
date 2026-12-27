@@ -333,7 +333,9 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
         },
         ignore_white: drop_white,
         ignore_background: false,
-        snap_curves_to_lines: try_logo_mode || (s.mode == UiMode::Bw && s.smoothing < 45),
+        snap_curves_to_lines: try_logo_mode
+            || (s.mode == UiMode::Bw && s.smoothing < 45)
+            || (s.mode == UiMode::Color && s.smoothing >= 20),
         shapes: !use_strokes,
         auto_grouping: true,
         gradients: s.gradients && s.mode != UiMode::Bw && !try_logo_mode,
