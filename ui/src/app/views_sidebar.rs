@@ -770,16 +770,69 @@ impl VectorAnythingApp {
                                                                         ),
                                                                 ),
                                                         )
+                                                        .when(self.ai_ocr_output == crate::tracer_client::OcrOutputMode::Curve, |col| {
+                                                            col.child(
+                                                                div()
+                                                                    .pt(px(2.))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap(px(8.))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(10.5))
+                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                            .text_color(theme::ink())
+                                                                            .child("Cocokkan font"),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex()
+                                                                            .gap(px(4.))
+                                                                            .children(
+                                                                                crate::tracer_client::OcrMatchMode::ALL
+                                                                                    .iter()
+                                                                                    .copied()
+                                                                                    .map(|mode| {
+                                                                                        let active = self.ai_ocr_match_mode == mode;
+                                                                                        let id = match mode {
+                                                                                            crate::tracer_client::OcrMatchMode::Strict => "ocr-match-strict",
+                                                                                            crate::tracer_client::OcrMatchMode::Closest => "ocr-match-closest",
+                                                                                        };
+                                                                                        div()
+                                                                                            .id(id)
+                                                                                            .cursor_pointer()
+                                                                                            .px(px(9.))
+                                                                                            .py(px(4.))
+                                                                                            .rounded(px(7.))
+                                                                                            .border_1()
+                                                                                            .border_color(if active { theme::ink() } else { theme::line() })
+                                                                                            .bg(if active { theme::ink() } else { theme::paper_2() })
+                                                                                            .text_size(px(10.))
+                                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                            .text_color(if active { theme::paper() } else { theme::ink() })
+                                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                                this.set_ai_ocr_match_mode(mode, cx)
+                                                                                            }))
+                                                                                            .child(mode.label())
+                                                                                    }),
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                        })
                                                         .child(
                                                             div()
                                                                 .text_size(px(9.5))
                                                                 .line_height(px(13.5))
                                                                 .text_color(theme::muted())
-                                                                .child(match self.ai_ocr_output {
-                                                                    crate::tracer_client::OcrOutputMode::Curve => {
-                                                                        "Kurva (<path>): konversi outline font lokal (models/fonts + font OS) tanpa tag <text>; wajib lolos 3-Gate (gaya, rasio, IoU ≥ 0.85)."
+                                                                .child(match (self.ai_ocr_output, self.ai_ocr_match_mode) {
+                                                                    (crate::tracer_client::OcrOutputMode::Curve, crate::tracer_client::OcrMatchMode::Strict) => {
+                                                                        "Kurva Ketat (<path>): wajib lolos 3-Gate (gaya, rasio, IoU ≥ 0.85) tanpa tag <text>; gagal otomatis fallback trace piksel."
                                                                     }
-                                                                    crate::tracer_client::OcrOutputMode::Text => {
+                                                                    (crate::tracer_client::OcrOutputMode::Curve, crate::tracer_client::OcrMatchMode::Closest) => {
+                                                                        "Kurva Paling Mirip (<path>): Storia + FontDNA + Google Fonts OFL (on-demand cache) + tracking fit, tetap blokir salah bold/italic/serif/mono."
+                                                                    }
+                                                                    (crate::tracer_client::OcrOutputMode::Text, _) => {
                                                                         "Teks (<text>): teks SVG dapat diedit, dengan gaya bold/italic terverifikasi FontDNA (hanya pada teks keyakinan tinggi)."
                                                                     }
                                                                 }),

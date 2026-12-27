@@ -272,9 +272,11 @@ pub(super) fn apply_ocr_to_svg(
     width: u32,
     height: u32,
     output_mode: crate::tracer_client::OcrOutputMode,
+    match_mode: crate::tracer_client::OcrMatchMode,
 ) -> (String, Option<String>) {
     use crate::tracer_client::{
-        OcrOutputMode, OcrTextElement, append_text_elements_to_svg, sample_ocr_box_colors,
+        OcrMatchMode, OcrOutputMode, OcrTextElement, append_text_elements_to_svg,
+        nearest_svg_fill_hex, sample_ocr_box_colors,
     };
     use enhance::{Enhancer, FontCategory, ModelKind, crop_rgba_bbox, detect_and_read_text};
 
@@ -327,22 +329,24 @@ pub(super) fn apply_ocr_to_svg(
     if output_mode == OcrOutputMode::Curve {
         let extra_fonts = enhancer.models_dir.join("fonts");
         let extra_dir = extra_fonts.is_dir().then_some(extra_fonts.as_path());
-        let fonts = crate::tracer_client::discover_local_fonts(extra_dir, 240);
-        if fonts.is_empty() {
+        let mut fonts = crate::tracer_client::discover_local_fonts(extra_dir, 240);
+        let has_fontdna = enhancer.model_path(ModelKind::FontDna).is_file();
+        let has_storia = enhancer.model_path(ModelKind::StoriaFont).is_file();
+        if fonts.is_empty() && !has_storia {
             return (
                 svg,
                 Some("OCR Kurva: tidak ada font .ttf/.otf lokal (pakai trace piksel asli)".to_string()),
             );
         }
-        let has_fontdna = enhancer.model_path(ModelKind::FontDna).is_file();
         let mut matched_paths = Vec::new();
         let mut cover_rects = Vec::new();
+        let mut matched_names = Vec::new();
         let mut fallback_cnt = 0usize;
 
         for line in good_lines {
+            let crop = crop_rgba_bbox(src_rgba, width, height, line.bbox);
             let mut hint = crate::tracer_client::FontStyleHint::default();
             if has_fontdna {
-                let crop = crop_rgba_bbox(src_rgba, width, height, line.bbox);
                 if let Ok(prof) = enhance::font_match::analyze_word_font(
                     &enhancer,
                     &crop,
@@ -363,20 +367,45 @@ pub(super) fn apply_ocr_to_svg(
                     } else if prof.italic_prob <= 0.25 {
                         hint.is_italic = Some(false);
                     }
-                    if prof.category_prob >= 0.72 {
+                    if prof.category_prob >= 0.70 {
                         match prof.category {
                             FontCategory::Serif => hint.is_serif = Some(true),
-                            FontCategory::Sans => {
+                            FontCategory::Sans | FontCategory::Display | FontCategory::Handwriting => {
                                 hint.is_serif = Some(false);
                                 hint.is_mono = Some(false);
                             }
                             FontCategory::Monospace => hint.is_mono = Some(true),
-                            _ => {}
                         }
                     }
                 }
             }
-            if let Some(m) = crate::tracer_client::match_and_outline_text(
+
+            // Rank Google Fonts candidates visually via Storia when installed.
+            let mut preferred_families: Vec<String> = Vec::new();
+            if has_storia {
+                if let Ok(hits) =
+                    enhance::classify_font_storia(&enhancer, &crop, line.bbox.width, line.bbox.height, 6)
+                {
+                    for hit in hits.iter().take(3) {
+                        preferred_families.push(hit.family_key.clone());
+                        if match_mode == OcrMatchMode::Closest && hit.prob >= 0.08 {
+                            if let Some(p) = enhance::ensure_google_font_cached(&enhancer.models_dir, &hit.family_key) {
+                                if !fonts.iter().any(|f| f.path == p) {
+                                    #[cfg(feature = "engine")]
+                                    if let Some(face) = tracer::inspect_font_face(&p) {
+                                        fonts.push(face);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for hit in hits.iter().skip(3) {
+                        preferred_families.push(hit.family_key.clone());
+                    }
+                }
+            }
+
+            if let Some(m) = crate::tracer_client::match_and_outline_text_with_mode(
                 src_rgba,
                 width,
                 height,
@@ -387,10 +416,14 @@ pub(super) fn apply_ocr_to_svg(
                 &line.text,
                 hint,
                 &fonts,
+                match_mode,
+                &preferred_families,
             ) {
                 // Only replace over uniform solid banners to avoid painting ugly boxes over photos.
                 if let Some(bg_hex) = m.cover_bg_hex {
-                    cover_rects.push((line.bbox, bg_hex));
+                    let snapped_bg = nearest_svg_fill_hex(&svg, &bg_hex);
+                    cover_rects.push((line.bbox, snapped_bg));
+                    matched_names.push(format!("{} IoU={:.2}", m.matched_family, m.pixel_iou));
                     matched_paths.push(m.path);
                 } else {
                     fallback_cnt += 1;
@@ -404,7 +437,8 @@ pub(super) fn apply_ocr_to_svg(
             return (
                 svg,
                 Some(format!(
-                    "OCR Kurva: 0 lolos 3-Gate (IoU ≥ 0.85), {fallback_cnt} fallback trace piksel"
+                    "OCR Kurva ({}): 0 cocok, {fallback_cnt} fallback trace piksel",
+                    match_mode.label()
                 )),
             );
         }
@@ -425,10 +459,12 @@ pub(super) fn apply_ocr_to_svg(
             }
         }
         updated = crate::tracer_client::append_text_curves_to_svg(&updated, &matched_paths);
+        let detail = matched_names.first().map(|s| format!(" ({s})")).unwrap_or_default();
         return (
             updated,
             Some(format!(
-                "OCR Kurva: {matched_cnt} jadi <path>, {fallback_cnt} fallback piksel"
+                "OCR Kurva ({}): {matched_cnt} jadi <path>{detail}, {fallback_cnt} fallback",
+                match_mode.label()
             )),
         );
     }
@@ -503,6 +539,7 @@ pub(super) fn apply_ocr_to_svg(
     _width: u32,
     _height: u32,
     _output_mode: crate::tracer_client::OcrOutputMode,
+    _match_mode: crate::tracer_client::OcrMatchMode,
 ) -> (String, Option<String>) {
     (svg, Some("OCR belum diaktifkan pada build ini.".to_string()))
 }

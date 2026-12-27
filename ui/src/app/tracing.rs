@@ -28,6 +28,7 @@ impl VectorAnythingApp {
         let ai_remove_bg = self.ai_remove_bg;
         let ai_ocr_enabled = self.ai_ocr_enabled;
         let ai_ocr_output = self.ai_ocr_output;
+        let ai_ocr_match_mode = self.ai_ocr_match_mode;
         let custom_model = self.ai_custom_model.clone();
         let wants_ai = ai_mode != AiEnhanceMode::Off || ai_remove_bg;
         let cached_ai = if wants_ai {
@@ -136,6 +137,7 @@ impl VectorAnythingApp {
                             w,
                             h,
                             ai_ocr_output,
+                            ai_ocr_match_mode,
                         );
                         output.bytes = ocr_svg.len();
                         output.svg = ocr_svg;
