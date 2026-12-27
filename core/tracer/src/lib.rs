@@ -4,7 +4,10 @@
 
 mod bg;
 mod cleanup;
+mod paint;
 mod svg;
+
+pub use paint::{format_hex, paint_and_weld_at, parse_hex, pick_color_at};
 
 use trace::{Method, Mode, Palette, Raster, TraceError, TraceParams, trace_within};
 
@@ -526,7 +529,56 @@ pub fn trace_separated_layers(
 
     let flat_out = trace_rgba_inner(&flat_clean, width, height, flat_settings, true)?;
     let ink_out = trace_rgba(&ink_clean, width, height, ink_settings)?;
+    Ok(combine_separated_svg(flat_out, ink_out, width, height))
+}
 
+/// Re-traces edited layer buffers directly without re-running automatic region merging,
+/// preserving exact manual color-picker / paint-bucket welds performed by the user.
+pub fn trace_raw_layers(
+    flat_rgba: &[u8],
+    ink_rgba: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    settings: TraceSettings,
+    ink_threshold: u8,
+) -> Result<TraceOutput, String> {
+    let s = settings.clamped();
+    let Some(ink) = ink_rgba else {
+        return trace_rgba_inner(flat_rgba, width, height, s, true);
+    };
+    let flat_settings = TraceSettings {
+        mode: UiMode::Color,
+        colors: if s.colors >= 14 {
+            s.colors.saturating_add(2).min(32)
+        } else {
+            s.colors
+        },
+        smoothing: s.smoothing.saturating_add(14).min(82),
+        detail: s.detail.min(90),
+        centerline: false,
+        ..s
+    };
+    let ink_settings = TraceSettings {
+        mode: UiMode::Bw,
+        threshold: ink_threshold.clamp(20, 80) as u32,
+        detail: s.detail.max(88),
+        smoothing: s.smoothing.clamp(12, 28),
+        remove_bg: true,
+        gradients: false,
+        centerline: false,
+        ..s
+    };
+    let flat_out = trace_rgba_inner(flat_rgba, width, height, flat_settings, true)?;
+    let ink_out = trace_rgba(ink, width, height, ink_settings)?;
+    Ok(combine_separated_svg(flat_out, ink_out, width, height))
+}
+
+fn combine_separated_svg(
+    flat_out: TraceOutput,
+    ink_out: TraceOutput,
+    width: u32,
+    height: u32,
+) -> TraceOutput {
     let (flat_defs, flat_body) = split_svg_defs_and_body(&flat_out.svg);
     let (_ink_defs, ink_body) = split_svg_defs_and_body(&ink_out.svg);
 
@@ -547,7 +599,7 @@ pub fn trace_separated_layers(
         pct: 0.0,
     });
     let bytes = combined.len();
-    Ok(TraceOutput {
+    TraceOutput {
         svg: combined,
         width,
         height,
@@ -557,7 +609,7 @@ pub fn trace_separated_layers(
         bytes,
         transparent: flat_out.transparent,
         palette,
-    })
+    }
 }
 
 fn split_svg_defs_and_body(svg: &str) -> (String, String) {
