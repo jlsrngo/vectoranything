@@ -1,4 +1,5 @@
 mod ai;
+mod clipen_engine;
 mod export;
 mod format;
 mod paint_tools;
@@ -8,6 +9,7 @@ mod source;
 mod state;
 mod tracing;
 mod views_chrome;
+mod views_clipen;
 mod views_hero;
 mod views_sidebar;
 mod views_workspace;
@@ -42,12 +44,15 @@ const ZOOM_STEPS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
 
 use self::ai::{count_ai_models, first_custom_ai_model};
+use self::clipen_engine::initial_clipen_state;
 use self::state::*;
 use self::widgets::bind_slider;
 
 pub struct VectorAnythingApp {
     tracer: Arc<dyn TracerClient>,
     focus_handle: FocusHandle,
+    engine: VectorEngine,
+    clipen: ClipenEngineState,
     source: Option<LoadedSource>,
     preset: Option<Preset>,
     settings: TraceSettings,
@@ -174,10 +179,13 @@ impl VectorAnythingApp {
         focus_handle.focus(window, cx);
         let (ai_models_ready, ai_models_total) = count_ai_models();
         let ai_custom_model = first_custom_ai_model();
+        let clipen = initial_clipen_state();
 
         Self {
             tracer,
             focus_handle,
+            engine: VectorEngine::ClassicTrace,
+            clipen,
             source: None,
             preset: Some(Preset::Ilustrasi),
             settings: initial,

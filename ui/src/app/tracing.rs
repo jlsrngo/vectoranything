@@ -15,6 +15,10 @@ use super::pixels::*;
 
 impl VectorAnythingApp {
     pub(super) fn schedule_trace(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        if self.engine == VectorEngine::AiClipen {
+            self.schedule_clipen_trace(delay_ms, cx);
+            return;
+        }
         let Some(src) = &self.source else {
             return;
         };
