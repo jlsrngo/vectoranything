@@ -144,6 +144,10 @@ pub struct TraceParams {
     /// Scales whole-shape recognition tolerance up to ~1% of shape size, corner cut threshold
     /// (~35° at high values), and oscillating line straightening (up to ~2 px deviation).
     pub rapikan: f64,
+    /// Optional tiny-MLP proposer for degraded whole shapes (default `false`).
+    /// Never overrides an accepted strict-logic shape; requires high confidence and matching
+    /// relaxed geometric verification. Inert when no `shape_mlp.bin` is embedded.
+    pub smart_shapes: bool,
 }
 
 impl Default for TraceParams {
@@ -177,6 +181,7 @@ impl Default for TraceParams {
             logo_colors: Vec::new(),
             logo_white: true,
             rapikan: 0.0,
+            smart_shapes: false,
         }
     }
 }
