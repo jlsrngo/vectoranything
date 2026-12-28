@@ -87,34 +87,74 @@ pub fn probe_vlm_endpoint(endpoint_url: &str, timeout_ms: u64) -> bool {
 /// Keeps only the primary connected foreground object near the artboard center,
 /// painting disconnected corner/border specks pure white (`#ffffff`).
 ///
-/// Mirrors the real-world Luigi evaluation finding where removing corner clutter
-/// halved reconstruction MAE (`28.9 -> 14.3`) and prevented orientation flips.
+/// Uses a 4-edge **border flood-fill** so white interiors enclosed by an outline
+/// (like Boo's face, eyes, eyebrows, fangs, and tongue) remain completely intact.
 pub fn isolate_primary_object_rgba(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     let (wu, hu) = (w as usize, h as usize);
     if wu == 0 || hu == 0 || rgba.len() < wu * hu * 4 {
         return rgba.to_vec();
     }
     let total = wu * hu;
-    let mut fg = vec![false; total];
-    let mut fg_count = 0usize;
-    for i in 0..total {
-        let a = rgba[i * 4 + 3];
-        if a < 16 {
-            continue;
+    let is_bg_pixel = |idx: usize| -> bool {
+        let base = idx * 4;
+        rgba[base + 3] < 16
+            || (rgba[base] >= 242 && rgba[base + 1] >= 242 && rgba[base + 2] >= 242)
+    };
+
+    // 1. Flood-fill background strictly from the 4 artboard borders.
+    let mut outside_bg = vec![false; total];
+    let mut bg_stack = Vec::with_capacity((wu + hu) * 2);
+    for x in 0..wu {
+        for y in [0, hu - 1] {
+            let idx = y * wu + x;
+            if !outside_bg[idx] && is_bg_pixel(idx) {
+                outside_bg[idx] = true;
+                bg_stack.push(idx);
+            }
         }
-        let r = rgba[i * 4];
-        let g = rgba[i * 4 + 1];
-        let b = rgba[i * 4 + 2];
-        if r < 244 || g < 244 || b < 244 {
+    }
+    for y in 0..hu {
+        for x in [0, wu - 1] {
+            let idx = y * wu + x;
+            if !outside_bg[idx] && is_bg_pixel(idx) {
+                outside_bg[idx] = true;
+                bg_stack.push(idx);
+            }
+        }
+    }
+    while let Some(idx) = bg_stack.pop() {
+        let x = idx % wu;
+        let y = idx / wu;
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx < wu && ny < hu {
+                let nidx = ny * wu + nx;
+                if !outside_bg[nidx] && is_bg_pixel(nidx) {
+                    outside_bg[nidx] = true;
+                    bg_stack.push(nidx);
+                }
+            }
+        }
+    }
+
+    // 2. Everything not reachable from the border is solid foreground (includes white interiors).
+    let mut fg_count = 0usize;
+    let mut fg = vec![false; total];
+    for i in 0..total {
+        if !outside_bg[i] {
             fg[i] = true;
             fg_count += 1;
         }
     }
-    // If image is nearly empty or almost full-bleed, leave untouched.
     if fg_count < 16 || fg_count > (total * 92) / 100 {
         return rgba.to_vec();
     }
 
+    // 3. Keep the largest center-weighted solid component.
     let mut visited = vec![false; total];
     let mut best_comp: Vec<usize> = Vec::new();
     let mut best_score = -1.0f64;
@@ -258,7 +298,9 @@ pub fn run_clipen_vlm_pipeline(
     let data_uri = format!("data:image/png;base64,{}", base64_encode(&png_bytes));
 
     let raw_reply = post_local_vlm_chat(cfg, &data_uri)?;
-    let dsl_code = strip_markdown_fences(&raw_reply);
+    let raw_dsl = strip_markdown_fences(&raw_reply);
+    let working_rgba_256 = rgb_to_rgba_opaque(&rgb256);
+    let dsl_code = crate::clipen_autofit::autofit_clipen_colors(&raw_dsl, &working_rgba_256, 256, 256, 256.0);
 
     let out_w = width.max(256);
     let out_h = height.max(256);
@@ -614,6 +656,15 @@ fn crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
     !crc
 }
 
+fn rgb_to_rgba_opaque(rgb: &[u8]) -> Vec<u8> {
+    let px = rgb.len() / 3;
+    let mut out = Vec::with_capacity(px * 4);
+    for c in rgb.chunks_exact(3) {
+        out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,6 +697,41 @@ mod tests {
         // Center object preserved
         let ci = (15 * w + 15) as usize * 4;
         assert_eq!(&clean[ci..ci + 3], &[240, 140, 40]);
+    }
+
+    #[test]
+    fn preserves_white_interior_and_inner_eyes() {
+        let (w, h) = (40u32, 40u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        // Closed black outline box (simulates Boo silhouette around a white face)
+        for y in 8..32 {
+            for x in 8..32 {
+                if y == 8 || y == 31 || x == 8 || x == 31 {
+                    let i = (y * w + x) as usize * 4;
+                    rgba[i] = 10;
+                    rgba[i + 1] = 10;
+                    rgba[i + 2] = 10;
+                }
+            }
+        }
+        // Disconnected black eye inside the white face
+        for y in 16..20 {
+            for x in 16..20 {
+                let i = (y * w + x) as usize * 4;
+                rgba[i] = 12;
+                rgba[i + 1] = 12;
+                rgba[i + 2] = 12;
+            }
+        }
+        // Corner speck outside outline
+        rgba[0] = 0;
+        rgba[1] = 0;
+        rgba[2] = 0;
+
+        let clean = isolate_primary_object_rgba(&rgba, w, h);
+        assert_eq!(&clean[0..3], &[255, 255, 255], "corner speck must be removed");
+        let eye_idx = (18 * w + 18) as usize * 4;
+        assert_eq!(&clean[eye_idx..eye_idx + 3], &[12, 12, 12], "inner eye must survive border flood-fill");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 mod bg;
 mod cleanup;
+mod clipen_autofit;
 mod clipen_bridge;
 mod font_curves;
 mod paint;
@@ -11,6 +12,7 @@ mod svg;
 mod text_curves;
 mod vlm_client;
 
+pub use clipen_autofit::{autofit_clipen_colors, eval_clipen_with_autofit};
 pub use clipen_bridge::{
     CLIPEN_PIPE_GBNF, ClipenEvalResult, eval_clipen_dsl, find_clipen_binary,
     shift_clipen_at_coords, validate_clipen_gbnf,
