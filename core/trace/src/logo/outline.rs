@@ -42,6 +42,8 @@ pub(crate) struct Style {
     pub loose: f64,
     /// Find corners of a gentler turn than `corner_deg` too, where they are sharp.
     pub sharp: Option<Sharp>,
+    /// Contour cleanup strength (`0.0..=100.0`, default `0.0` = exact legacy behaviour).
+    pub rapikan: f64,
 }
 
 impl Default for Style {
@@ -63,6 +65,18 @@ impl Default for Style {
             contour: false,
             loose: 0.0,
             sharp: None,
+            rapikan: 0.0,
+        }
+    }
+}
+
+impl Style {
+    #[inline]
+    pub(crate) fn rapikan_unit(&self) -> f64 {
+        if self.rapikan.is_finite() {
+            (self.rapikan / 100.0).clamp(0.0, 1.0)
+        } else {
+            0.0
         }
     }
 }
@@ -95,6 +109,7 @@ fn snap_line(run: &[Point], st: &Style, stats: &mut Stats, segs: &mut Vec<Cubic>
         }
         // Orthogonal least-squares (PCA) fallback catches straight diagonals whose
         // endpoints were slightly pulled by a corner or anti-aliasing step.
+        let rap = st.rapikan_unit();
         if run.len() >= 8 && len >= 6.0 {
             let inv_n = 1.0 / run.len() as f64;
             let (mut mx, mut my) = (0.0, 0.0);
@@ -121,6 +136,43 @@ fn snap_line(run: &[Point], st: &Style, stats: &mut Stats, segs: &mut Vec<Cubic>
                 stats.lines += 1;
                 segs.push(line_cubic(*a, *b));
                 return true;
+            }
+            // Rapikan: promote a long nearly-flat run (e.g. a 1 px jagged edge smoothed by
+            // antijag_fair down to ~0.4–0.9 px residual) to a pure straight line when its
+            // deviation stays tiny relative to its length (<= 0.8% of length, capped at 1.0 px),
+            // OR when signed deviation across the PCA/OLS line flips sign >= 3 times within <= 2 px.
+            // True circular arcs (sagitta L²/8R) and large teeth (> 2 px) stay intact.
+            if rap > 0.0 && len >= 8.0 {
+                let mean = Point::new(mx, my);
+                let max_osc_dev = (2.0 * rap).max(st.line_tol);
+                let max_flat_dev = if len >= 16.0 {
+                    (0.008 * len).clamp(st.line_tol, 1.0 * rap)
+                } else {
+                    0.0
+                };
+                let mut max_dev = 0.0f64;
+                let mut flips = 0usize;
+                let mut last_sign = 0i8;
+                let sign_eps = 0.12;
+                for q in run {
+                    let sdist = (*q - mean).dot(ln);
+                    let ad = sdist.abs();
+                    if ad > max_dev {
+                        max_dev = ad;
+                    }
+                    if ad >= sign_eps {
+                        let s = if sdist > 0.0 { 1i8 } else { -1i8 };
+                        if last_sign != 0 && s != last_sign {
+                            flips += 1;
+                        }
+                        last_sign = s;
+                    }
+                }
+                if (flips >= 3 && max_dev <= max_osc_dev) || (max_flat_dev > 0.0 && max_dev <= max_flat_dev) {
+                    stats.lines += 1;
+                    segs.push(line_cubic(*a, *b));
+                    return true;
+                }
             }
         }
     }
@@ -174,18 +226,27 @@ fn fit_run(run: &[Point], sg: f64, st: &Style, stats: &mut Stats, segs: &mut Vec
         }
         return;
     }
+    if st.rapikan_unit() > 0.0 && snap_line(run, st, stats, segs) {
+        return;
+    }
     let sm = if st.contour { taubin_pinned(run, sg) } else { smooth_open(run, sg) };
     if snap_line(&sm, st, stats, segs) {
         return;
     }
     let (Some(&a), Some(&b)) = (sm.first(), sm.last()) else { return };
     let len = a.distance(b);
+    let rap = st.rapikan_unit();
+    let eff_circle_tol = if rap > 0.0 {
+        st.circle_tol.max(0.25 + 0.10 * rap)
+    } else {
+        st.circle_tol
+    };
     if st.snap
-        && st.arcs
+        && (st.arcs || rap > 0.0)
         && sm.len() > 12
         && len > 1.0
         && let Some(c) = circle_fit(&sm)
-        && c.resid < st.circle_tol
+        && c.resid < eff_circle_tol
         && c.r > 2.5
         && c.r < 400.0
         && let Some((a0, a1)) = sweep(&sm, c.c)
@@ -223,6 +284,11 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
         whole(&mut segs);
         return segs;
     };
+    let rap = st.rapikan_unit();
+    if rap > 0.0 {
+        // Endpoints remain pinned strictly so shared edges between two colors stay gap-free.
+        r = antijag_fair(&r, false, step, 2).0;
+    }
     let n = r.len();
     let s0 = smooth_open(&r, (0.18 / step).max(1.0));
     let w = ((st.corner_win / step).round() as usize).max(2);
@@ -231,10 +297,15 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
         let (v1, v2) = (c - a, b - c);
         v1.cross(v2).atan2(v1.dot(v2)).abs().to_degrees()
     };
+    let eff_corner_deg = if rap > 0.0 && !st.contour {
+        st.corner_deg.min(35.0 + 35.0 * (1.0 - rap))
+    } else {
+        st.corner_deg
+    };
     let mut cuts = vec![0];
     for i in w..n.saturating_sub(w) {
         let here = angle(i);
-        if here >= st.corner_deg && here >= angle(i - 1) && here > angle(i + 1) && cuts.last().is_none_or(|&l| i - l > w) {
+        if here >= eff_corner_deg && here >= angle(i - 1) && here > angle(i + 1) && cuts.last().is_none_or(|&l| i - l > w) {
             cuts.push(i);
         }
     }
@@ -271,7 +342,8 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
 
 fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> {
     let (mut r, step) = resample_closed(p, st.step)?;
-    if st.snap || st.contour {
+    let rap = st.rapikan_unit();
+    if st.snap || st.contour || rap > 0.0 {
         r = antijag_fair(&r, true, step, 2).0;
     }
     let sg = st.sigma / step;
@@ -288,7 +360,12 @@ fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> 
     }
     let w = ((st.corner_win / step).round() as usize).max(2);
     let corner_samples = if forced.is_empty() { &s0 } else { &r };
-    let mut corners = find_corners(corner_samples, w, st.corner_deg);
+    let eff_corner_deg = if rap > 0.0 && !st.contour {
+        st.corner_deg.min(35.0 + 35.0 * (1.0 - rap))
+    } else {
+        st.corner_deg
+    };
+    let mut corners = find_corners(corner_samples, w, eff_corner_deg);
     let restored = !forced.is_empty();
     corners.extend(forced);
     if let Some(sharp) = &st.sharp {
@@ -302,9 +379,14 @@ fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> 
     let n = r.len();
     if corners.is_empty() {
         let s = if st.contour { taubin_closed(&r, sg) } else { smooth_closed(&r, sg) };
+        let eff_circle_tol = if rap > 0.0 {
+            st.circle_tol.max(0.25 + 0.55 * rap)
+        } else {
+            st.circle_tol
+        };
         if st.snap
             && let Some(c) = circle_fit(&s)
-            && c.resid < st.circle_tol
+            && c.resid < eff_circle_tol
             && c.r > 2.5
         {
             // Keep the loop's own direction and starting point: holes must stay opposite to
@@ -352,19 +434,25 @@ pub(crate) fn fit_outline(p: &[Point], st: &Style, stats: &mut Stats) -> Option<
         return None;
     }
     let mut local = Stats::default();
+    let rap = st.rapikan_unit();
+    let eff_max_dev = if rap > 0.0 && !st.contour {
+        st.max_dev.max(1.2 + 0.5 * rap)
+    } else {
+        st.max_dev
+    };
     // The reference is the raw outline, densified so the check never depends on how sparse it is
     // (and de-jagged / smoothed when Anti-Jag or contour smoothing is active).
     let reference = resample_closed(p, st.check_step / 0.3).map_or_else(
         || p.to_vec(),
         |(d, step)| {
-            let base = if st.snap || st.contour { antijag_fair(&d, true, step, 3).0 } else { d };
+            let base = if st.snap || st.contour || rap > 0.0 { antijag_fair(&d, true, step, 3).0 } else { d };
             if st.contour { smooth_closed(&base, st.sigma / step) } else { base }
         },
     );
     let checked = |st: &Style, local: &mut Stats| {
         styled_fit(p, st, local).filter(|s| sane(s)).filter(|s| {
             let samples = sample_cubics(s, st.check_step);
-            all_within(&samples, &reference, st.max_dev) && all_within(&reference, &samples, st.max_dev)
+            all_within(&samples, &reference, eff_max_dev) && all_within(&reference, &samples, eff_max_dev)
         })
     };
     // A fit that strays is tried again without the clever parts before the plain fit, which

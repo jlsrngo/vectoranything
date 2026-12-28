@@ -140,6 +140,10 @@ pub struct TraceParams {
     /// transparent areas stay holes. With the colors found automatically, white is always its own,
     /// and with [`ignore_white`](Self::ignore_white) white areas are left out whatever this says.
     pub logo_white: bool,
+    /// Contour cleanup strength (`0.0..=100.0`, default `0.0` = exact legacy behaviour).
+    /// Scales whole-shape recognition tolerance up to ~1% of shape size, corner cut threshold
+    /// (~35° at high values), and oscillating line straightening (up to ~2 px deviation).
+    pub rapikan: f64,
 }
 
 impl Default for TraceParams {
@@ -172,11 +176,21 @@ impl Default for TraceParams {
             variable_width: false,
             logo_colors: Vec::new(),
             logo_white: true,
+            rapikan: 0.0,
         }
     }
 }
 
 impl TraceParams {
+    /// Normalized `rapikan` strength in `0.0..=1.0` (`0.0` for NaN/negative/legacy default).
+    pub fn rapikan_unit(&self) -> f64 {
+        if self.rapikan.is_finite() {
+            (self.rapikan / 100.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
     /// How outlines are fitted: Paths sets how closely the curves follow the edge (0.08 px at 100,
     /// 0.33 px at 50, 0.78 px at 0) and, in Black and White below 100, how long the bumps along an
     /// edge are that are smoothed away (longer on a larger image), Corners the turn that makes a
@@ -187,6 +201,7 @@ impl TraceParams {
         // Parameters come from users and agents: a NaN or infinity must not reach the geometry.
         let unit = |v: f64, default: f64| if v.is_finite() { (v / 100.0).clamp(0.0, 1.0) } else { default };
         let snap = self.snap_curves_to_lines;
+        let rap = self.rapikan_unit();
         logo::Style {
             step: 0.25,
             tol: 0.08 + 0.7 * (1.0 - unit(self.paths, 0.5)).powf(1.5),
@@ -203,6 +218,7 @@ impl TraceParams {
             } else {
                 (1.0 - unit(self.paths, 0.5)) * 0.72
             },
+            rapikan: rap * 100.0,
             ..logo::Style::default()
         }
     }

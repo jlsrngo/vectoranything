@@ -47,8 +47,28 @@ fn tolerance(size: f64) -> f64 {
     (0.002 * size).max(0.5)
 }
 
-/// The shape the closed outline `sp` is, if it is one (and at least 6 px across).
+/// Shape tolerance scaled by `rapikan` (`0.0..=100.0`):
+/// - `0.0` reproduces [`tolerance`] identically (`0.2%`, min `0.5 px`).
+/// - `100.0` allows up to `1.0%` of the shape size.
+fn tolerance_with_rapikan(size: f64, rapikan: f64) -> f64 {
+    let u = if rapikan.is_finite() { (rapikan / 100.0).clamp(0.0, 1.0) } else { 0.0 };
+    if u <= 0.0 {
+        return tolerance(size);
+    }
+    let frac = 0.002 + 0.008 * u;
+    (frac * size).max(0.5)
+}
+
+/// The shape the closed outline `sp` is, if it is one (and at least 6 px across), using default
+/// legacy tolerance (`rapikan = 0`).
+#[allow(dead_code)]
 pub(crate) fn recognise(sp: &SubPath, hard: bool) -> Option<TracedShape> {
+    recognise_with_rapikan(sp, hard, 0.0)
+}
+
+/// The shape the closed outline `sp` is, if it is one (and at least 6 px across), with
+/// tolerance scaled smoothly by `rapikan` (`0.0..=100.0`, max ~1% of shape size).
+pub(crate) fn recognise_with_rapikan(sp: &SubPath, hard: bool, rapikan: f64) -> Option<TracedShape> {
     if !sp.closed || sp.anchors.len() < 2 {
         return None;
     }
@@ -89,7 +109,13 @@ pub(crate) fn recognise(sp: &SubPath, hard: bool) -> Option<TracedShape> {
     let axis = if spread < 0.01 * mean { 0.0 } else { 0.5 * (2.0 * sxy).atan2(sxx - syy) };
     let size = 4.0 * major.sqrt();
     // (An outline without anti-aliasing is only known to about half a pixel.)
-    let tol = tolerance(size) * if hard { 1.5 } else { 1.0 };
+    let base_tol = tolerance_with_rapikan(size, rapikan);
+    // Keep non-AA slack from pushing shape tolerance past ~1% when rapikan is active.
+    let tol = if rapikan > 0.0 {
+        (base_tol * if hard { 1.15 } else { 1.0 }).min((0.010 * size).max(0.75))
+    } else {
+        base_tol * if hard { 1.5 } else { 1.0 }
+    };
     if size < 6.0 || !size.is_finite() {
         return None;
     }
@@ -108,11 +134,19 @@ pub(crate) fn recognise(sp: &SubPath, hard: bool) -> Option<TracedShape> {
             ((x / rx).hypot(y / ry) - 1.0).abs() * rx
         });
         if off.fold(0.0, f64::max) <= tol {
-            // Radii this close are a circle's, of the outline's area: a circle without anti-aliasing
-            // is fitted a little wider one way than the other.
-            let circle = (rx - ry).abs() <= 2.0 * tol;
-            let (rx, ry) = if circle { ((rx * ry).sqrt(), (rx * ry).sqrt()) } else { (rx, ry) };
-            return Some(TracedShape::Ellipse { center: c, rx, ry, rotation: if circle { 0.0 } else { axis.to_degrees() } });
+            // Protect clean regular polygons (e.g. a small octagon with straight sides & corners)
+            // from being swallowed by the looser ellipse/circle tolerance.
+            let straight_sides = (0..sp.segment_count())
+                .filter(|&i| sp.segment_is_line(i) && sp.segment(i).p0.distance(sp.segment(i).p3) >= 4.0)
+                .count();
+            let looks_like_polygon = rapikan > 0.0 && straight_sides >= 5;
+            if !looks_like_polygon {
+                // Radii this close are a circle's, of the outline's area: a circle without anti-aliasing
+                // is fitted a little wider one way than the other.
+                let circle = (rx - ry).abs() <= 2.0 * tol;
+                let (rx, ry) = if circle { ((rx * ry).sqrt(), (rx * ry).sqrt()) } else { (rx, ry) };
+                return Some(TracedShape::Ellipse { center: c, rx, ry, rotation: if circle { 0.0 } else { axis.to_degrees() } });
+            }
         }
     }
 
@@ -125,7 +159,13 @@ pub(crate) fn recognise(sp: &SubPath, hard: bool) -> Option<TracedShape> {
         .map(|i| sp.segment(i))
         .max_by(|a, b| a.p0.distance(a.p3).total_cmp(&b.p0.distance(b.p3)))
         .map(|s| folded((s.p3 - s.p0).y.atan2((s.p3 - s.p0).x)));
-    for angle in side.into_iter().chain([folded(axis), 0.0]) {
+    let mut best_rect: Option<(f64, TracedShape)> = None;
+    let angles: [Option<f64>; 3] = if rapikan > 0.0 {
+        [Some(0.0), side, Some(folded(axis))]
+    } else {
+        [side, Some(0.0), Some(folded(axis))]
+    };
+    for angle in angles.into_iter().flatten() {
         let xy: Vec<(f64, f64)> = pts.iter().map(|&p| local(p, angle)).collect();
         let (hw, hh) = xy.iter().fold((0.0f64, 0.0f64), |m, p| (m.0.max(p.0.abs()), m.1.max(p.1.abs())));
         // (Its half sizes: where its sides lie on average, not where their farthest points do.)
@@ -153,17 +193,42 @@ pub(crate) fn recognise(sp: &SubPath, hard: bool) -> Option<TracedShape> {
             each.fold(0.0, f64::max)
         };
         let rectangle = |radius: f64| TracedShape::Rectangle { center: c, width: 2.0 * hw, height: 2.0 * hh, radius, rotation: angle.to_degrees() };
+        let improves = |best: &Option<(f64, TracedShape)>, err: f64| match best {
+            None => true,
+            Some((best_err, TracedShape::Rectangle { rotation, .. })) if *rotation == 0.0 && angle.abs() > 0.0 => {
+                // Only tilt away from an already-valid upright fit if the tilted angle is much better.
+                err + 0.35 < *best_err
+            }
+            Some((best_err, _)) => err + 0.05 < *best_err,
+        };
         // Square corners (anti-aliasing and blur take a little off a corner: that is no radius).
         // (Not of a thin bar: it is all corners, and would pass for a rectangle whatever it is.)
-        if off(0.0, if hw.min(hh) >= 2.0 * CORNER { CORNER_SLACK } else { 0.0 }) <= tol {
-            return Some(rectangle(0.0));
+        let sq_err = off(0.0, if hw.min(hh) >= 2.0 * CORNER { CORNER_SLACK } else { 0.0 });
+        if sq_err <= tol {
+            let cand = (sq_err, rectangle(0.0));
+            if rapikan <= 0.0 {
+                return Some(cand.1);
+            }
+            if improves(&best_rect, cand.0) {
+                best_rect = Some(cand);
+            }
+            continue;
         }
         // Rounded ones: the radius that fits best, near the one the area says ((4 − π) r² is missing).
         let by_area = ((4.0 * hw * hh - area) / (4.0 - std::f64::consts::PI)).max(0.0).sqrt();
         let radii = (0..=40).map(|k| by_area + (f64::from(k) - 20.0) * 0.15).filter(|r| (CORNER..=hw.min(hh)).contains(r));
-        if let Some((_, radius)) = radii.map(|r| (off(r, 0.0), r)).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|best| best.0 <= tol) {
-            return Some(rectangle(radius));
+        if let Some((err, radius)) = radii.map(|r| (off(r, 0.0), r)).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|best| best.0 <= tol) {
+            let cand = (err, rectangle(radius));
+            if rapikan <= 0.0 {
+                return Some(cand.1);
+            }
+            if improves(&best_rect, cand.0) {
+                best_rect = Some(cand);
+            }
         }
+    }
+    if let Some((_, rect)) = best_rect {
+        return Some(rect);
     }
 
     // A regular polygon: going round it, its outline is nearest its middle once a side and farthest
