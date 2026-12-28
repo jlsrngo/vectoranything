@@ -1,0 +1,185 @@
+{
+  "version": "models-v1",
+  "repository": "jlsrngo/vectoranything",
+  "release_tag": "models-v1",
+  "note": "Commercial-safe permissive ONNX bundle. Non-commercial benchmarks (e.g. 4x_IllustrationJaNai_V1_ESRGAN_135k.pth, CC-BY-NC-SA-4.0) and pale-line anime.onnx are intentionally excluded.",
+  "total_bytes": 382627742,
+  "assets": [
+    {
+      "slot": "SpanArt",
+      "local_path": "models/vectorclean_2x_v2_fp16.onnx",
+      "release_asset": "vectorclean_2x_v2_fp16.onnx",
+      "size_bytes": 833555,
+      "sha256": "b602147b4b3a596fef6ed0336c796197dfab4d2c139b85f6e6a17b828558f5b4",
+      "license": "MIT / CC-BY",
+      "heavy": false,
+      "include_in_lite": true,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/vectorclean_2x_v2_fp16.onnx"
+    },
+    {
+      "slot": "SpanArt",
+      "local_path": "models/vectorclean_2x_fp16.onnx",
+      "release_asset": "vectorclean_2x_fp16.onnx",
+      "size_bytes": 833555,
+      "sha256": "a2b5faf3162d7d46f9ad5585b52228747122ec6803925c0212e434f28f3031bf",
+      "license": "MIT / CC-BY",
+      "heavy": false,
+      "include_in_lite": false,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/vectorclean_2x_fp16.onnx"
+    },
+    {
+      "slot": "VectorRefine",
+      "local_path": "models/vectorrefine_1x_fp16.onnx",
+      "release_asset": "vectorrefine_1x_fp16.onnx",
+      "size_bytes": 825220,
+      "sha256": "3119af471c8db8835792d1b8ef0e514baf7e6171e449c606c0b3d3d064a33293",
+      "license": "MIT",
+      "heavy": false,
+      "include_in_lite": true,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/vectorrefine_1x_fp16.onnx"
+    },
+    {
+      "slot": "InkFlat",
+      "local_path": "models/inkflat_convnext_tiny_v1_fp16.onnx",
+      "release_asset": "inkflat_convnext_tiny_v1_fp16.onnx",
+      "size_bytes": 58651043,
+      "sha256": "07ef91a0b25f155b61ebffdd590dc58fbeb644f37223b0f3fbdb590337ae4226",
+      "license": "Apache-2.0",
+      "heavy": true,
+      "include_in_lite": true,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/inkflat_convnext_tiny_v1_fp16.onnx"
+    },
+    {
+      "slot": "Restore1x",
+      "local_path": "models/restore_1x_convnext_base_2head_v1_fp16.onnx",
+      "release_asset": "restore_1x_convnext_base_2head_v1_fp16.onnx",
+      "size_bytes": 195859274,
+      "sha256": "7dd440c8f60b56f9a078255212cf81cb1417c0d2e7e4be810b97bb53a74ffa2b",
+      "license": "Apache-2.0",
+      "heavy": true,
+      "include_in_lite": false,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/restore_1x_convnext_base_2head_v1_fp16.onnx"
+    },
+    {
+      "slot": "PathRefiner",
+      "local_path": "models/pathrefiner_128_fp16.onnx",
+      "release_asset": "pathrefiner_128_fp16.onnx",
+      "size_bytes": 15769071,
+      "sha256": "b37758ec371f5d0cf989488dabb643130bbef5754fab3ab6601093d7b20a65e7",
+      "license": "MIT",
+      "heavy": false,
+      "include_in_lite": true,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/pathrefiner_128_fp16.onnx"
+    },
+    {
+      "slot": "LineArtContour",
+      "local_path": "models/lineart/contour.onnx",
+      "release_asset": "lineart_contour.onnx",
+      "size_bytes": 8602686,
+      "sha256": "df4e518f3a958d2eba69cbc4e1fea63d3b0feb57f6aa4f8315a7575efcbc5e11",
+      "license": "MIT",
+      "heavy": false,
+      "include_in_lite": true,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/lineart_contour.onnx"
+    },
+    {
+      "slot": "LineArtSketch",
+      "local_path": "models/lineart/opensketch.onnx",
+      "release_asset": "lineart_opensketch.onnx",
+      "size_bytes": 8602686,
+      "sha256": "e4abb6849fc3f3e47ab07dcdc44ee93a7b2b60cb3a841b77c95483633d812cad",
+      "license": "MIT",
+      "heavy": false,
+      "include_in_lite": false,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/lineart_opensketch.onnx"
+    },
+    {
+      "slot": "OcrDet",
+      "local_path": "models/ppocrv5_mobile_det.onnx",
+      "release_asset": "ppocrv5_mobile_det.onnx",
+      "size_bytes": 4826518,
+      "sha256": "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
+      "license": "Apache-2.0",
+      "heavy": false,
+      "include_in_lite": true,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/ppocrv5_mobile_det.onnx"
+    },
+    {
+      "slot": "OcrRec",
+      "local_path": "models/ppocrv5_latin_rec.onnx",
+      "release_asset": "ppocrv5_latin_rec.onnx",
+      "size_bytes": 7862832,
+      "sha256": "614ffc2d6d3902d360fad7f1b0dd455ee45e877069d14c4e51a99dc4ef144409",
+      "license": "Apache-2.0",
+      "heavy": false,
+      "include_in_lite": true,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/ppocrv5_latin_rec.onnx"
+    },
+    {
+      "slot": "OcrRec",
+      "local_path": "models/ppocrv5_latin_dict.txt",
+      "release_asset": "ppocrv5_latin_dict.txt",
+      "size_bytes": 1634,
+      "sha256": "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff",
+      "license": "Apache-2.0",
+      "heavy": false,
+      "include_in_lite": true,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/ppocrv5_latin_dict.txt"
+    },
+    {
+      "slot": "OcrCls",
+      "local_path": "models/ppocrv5_cls.onnx",
+      "release_asset": "ppocrv5_cls.onnx",
+      "size_bytes": 6774157,
+      "sha256": "34ec07c0bcd591da2ae6651924a1d8fb85f7ca60ac9a58ac417ecf12a5fc1e1a",
+      "license": "Apache-2.0",
+      "heavy": false,
+      "include_in_lite": true,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/ppocrv5_cls.onnx"
+    },
+    {
+      "slot": "FontDna",
+      "local_path": "models/glyphdna_int8.onnx",
+      "release_asset": "glyphdna_int8.onnx",
+      "size_bytes": 8895184,
+      "sha256": "5e4a108fec9e1b2341da2f5a2e67ff4f8d1efa91406555b89537a4385d2db601",
+      "license": "MIT",
+      "heavy": false,
+      "include_in_lite": true,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/glyphdna_int8.onnx"
+    },
+    {
+      "slot": "StoriaFont",
+      "local_path": "models/storia_font_classify.onnx",
+      "release_asset": "storia_font_classify.onnx",
+      "size_bytes": 64057660,
+      "sha256": "44aa3d46804aa55b7841a0eb6dcc9bb72badd6d01645e5c7448a70525655b7b6",
+      "license": "Apache-2.0",
+      "heavy": true,
+      "include_in_lite": false,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/storia_font_classify.onnx"
+    },
+    {
+      "slot": "StoriaFont",
+      "local_path": "models/storia_fonts_mapping.yaml",
+      "release_asset": "storia_fonts_mapping.yaml",
+      "size_bytes": 156261,
+      "sha256": "54678c2a265dfe68afeac5bb8938f084b66a3e413b3e95dd7edb5f9d4ea706a9",
+      "license": "Apache-2.0",
+      "heavy": false,
+      "include_in_lite": false,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/storia_fonts_mapping.yaml"
+    },
+    {
+      "slot": "StoriaFont",
+      "local_path": "models/storia_model_config.yaml",
+      "release_asset": "storia_model_config.yaml",
+      "size_bytes": 76406,
+      "sha256": "eb33dd3ed758879cf555923ae1c5af08f067995eee4ebd54d269cfb4ed905f79",
+      "license": "Apache-2.0",
+      "heavy": false,
+      "include_in_lite": false,
+      "download_url": "https://github.com/jlsrngo/vectoranything/releases/download/models-v1/storia_model_config.yaml"
+    }
+  ]
+}
