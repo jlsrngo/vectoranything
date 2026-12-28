@@ -3,8 +3,9 @@
 use super::bezier::{fit_cubics, tangent};
 use super::geom::{
     Cubic, all_within, arc_cubics, circle_fit, find_corners, finite, resample_closed, resample_open, sample_cubics, smooth_closed, smooth_open,
-    smooth_pinned, wide_pinned_kernel,
+    taubin_closed, taubin_pinned, wide_pinned_kernel,
 };
+use super::merge::consolidate_cubics;
 use super::restore::{RestoreParams, restore_corners};
 use super::sharp::{Sharp, sharpen_corners};
 use geom::Point;
@@ -142,7 +143,7 @@ fn fit_run(run: &[Point], sg: f64, st: &Style, stats: &mut Stats, segs: &mut Vec
         }
         return;
     }
-    let sm = if st.contour { smooth_pinned(run, sg) } else { smooth_open(run, sg) };
+    let sm = if st.contour { taubin_pinned(run, sg) } else { smooth_open(run, sg) };
     if snap_line(&sm, st, stats, segs) {
         return;
     }
@@ -171,7 +172,9 @@ fn fit_run(run: &[Point], sg: f64, st: &Style, stats: &mut Stats, segs: &mut Vec
         }
         return;
     }
-    segs.extend(fit_cubics(&sm, tangent(&sm, 0, 4, 1), tangent(&sm, sm.len() - 1, 4, -1), st.tol));
+    let fitted = fit_cubics(&sm, tangent(&sm, 0, 4, 1), tangent(&sm, sm.len() - 1, 4, -1), st.tol);
+    let merge_tol = if st.contour { st.tol * 1.25 } else { st.tol * 1.05 };
+    segs.extend(consolidate_cubics(fitted, false, merge_tol));
 }
 
 /// The open run `p` as cubic Béziers from its first point to its last, both kept exactly: cut at
@@ -228,6 +231,9 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
     if !sane(&segs) {
         segs.clear();
         whole(&mut segs);
+    } else if segs.len() >= 2 {
+        let merge_tol = if st.contour { st.tol * 1.25 } else { st.tol * 1.05 };
+        segs = consolidate_cubics(segs, false, merge_tol);
     }
     segs
 }
@@ -261,7 +267,7 @@ fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> 
     corners.dedup();
     let n = r.len();
     if corners.is_empty() {
-        let s = smooth_closed(&r, sg);
+        let s = if st.contour { taubin_closed(&r, sg) } else { smooth_closed(&r, sg) };
         if st.snap
             && let Some(c) = circle_fit(&s)
             && c.resid < st.circle_tol
@@ -284,7 +290,9 @@ fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> 
         let t = t / len;
         let mut q = s;
         q.push(a);
-        return Some(fit_cubics(&q, t, -t, st.tol));
+        let fitted = fit_cubics(&q, t, -t, st.tol);
+        let merge_tol = if st.contour { st.tol * 1.25 } else { st.tol * 1.05 };
+        return Some(consolidate_cubics(fitted, true, merge_tol));
     }
     let mut segs: Vec<Cubic> = Vec::new();
     for (ci, &i0) in corners.iter().enumerate() {
@@ -293,7 +301,11 @@ fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> 
         let run: Vec<Point> = (0..count).filter_map(|k| r.get((i0 + k) % n).copied()).collect();
         fit_run(&run, sg, st, stats, &mut segs);
     }
-    (!segs.is_empty()).then_some(segs)
+    if segs.is_empty() {
+        return None;
+    }
+    let merge_tol = if st.contour { st.tol * 1.2 } else { st.tol };
+    Some(consolidate_cubics(segs, true, merge_tol))
 }
 
 fn sane(segs: &[Cubic]) -> bool {

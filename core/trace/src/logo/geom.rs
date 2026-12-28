@@ -93,6 +93,51 @@ pub(crate) fn smooth_closed(p: &[Point], sigma: f64) -> Vec<Point> {
     smooth_closed_with_taps(p, sigma).0
 }
 
+/// Zero-shrinkage bi-Gaussian (Taubin-style) smoothing of a closed polyline:
+/// cancels the O(σ²/2r) radial shrinkage on circles, eyes, and spots while
+/// suppressing high-frequency staircase jitter.
+pub(crate) fn taubin_closed(p: &[Point], sigma: f64) -> Vec<Point> {
+    if p.len() < 8 || sigma < 0.45 {
+        return smooth_closed(p, sigma);
+    }
+    let g1 = smooth_closed(p, sigma);
+    let g2 = smooth_closed(&g1, sigma);
+    const ALPHA: f64 = 0.72;
+    const MAX_PUSH: f64 = 0.40;
+    g1.iter()
+        .zip(&g2)
+        .map(|(&a, &b)| {
+            let d = (a - b) * ALPHA;
+            let len = d.hypot();
+            if len > MAX_PUSH { a + d * (MAX_PUSH / len) } else { a + d }
+        })
+        .collect()
+}
+
+/// Zero-shrinkage bi-Gaussian smoothing of an open run with pinned endpoints.
+pub(crate) fn taubin_pinned(p: &[Point], sigma: f64) -> Vec<Point> {
+    let n = p.len();
+    if n < 10 || sigma < 0.45 {
+        return smooth_pinned(p, sigma);
+    }
+    let g1 = smooth_pinned(p, sigma);
+    let g2 = smooth_pinned(&g1, sigma);
+    const ALPHA: f64 = 0.72;
+    const MAX_PUSH: f64 = 0.40;
+    let mut out: Vec<Point> = g1
+        .iter()
+        .zip(&g2)
+        .map(|(&a, &b)| {
+            let d = (a - b) * ALPHA;
+            let len = d.hypot();
+            if len > MAX_PUSH { a + d * (MAX_PUSH / len) } else { a + d }
+        })
+        .collect();
+    out[0] = p[0];
+    out[n - 1] = p[n - 1];
+    out
+}
+
 fn smooth_closed_with_taps(p: &[Point], sigma: f64) -> (Vec<Point>, usize) {
     let n = p.len();
     if n < 3 {
