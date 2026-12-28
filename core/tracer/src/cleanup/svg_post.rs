@@ -472,6 +472,172 @@ fn end_tangent(p0: (f64, f64), seg: RawSeg) -> (f64, f64) {
     if l > 1e-9 { (v.0 / l, v.1 / l) } else { (1.0, 0.0) }
 }
 
+fn seg_chord_len(p0: (f64, f64), seg: RawSeg) -> f64 {
+    let Some(end) = seg_end(seg) else {
+        return 0.0;
+    };
+    (end.0 - p0.0).hypot(end.1 - p0.1)
+}
+
+/// Shaves small collinear micro-thorns (2–3 segment bumps protruding from a straight/gentle
+/// flanking edge, such as halftone dots fused onto a hoodie drawstring).
+fn shave_collinear_thorns(
+    draw: Vec<((f64, f64), RawSeg)>,
+    tol: f64,
+) -> Vec<((f64, f64), RawSeg)> {
+    if draw.len() < 4 {
+        return draw;
+    }
+    let scale = (tol / 0.75).clamp(0.75, 2.5);
+    let mut out = Vec::with_capacity(draw.len());
+    out.push(draw[0]);
+    let mut i = 1usize;
+    while i < draw.len() {
+        let mut replaced = false;
+        let prev = out.last().copied().unwrap();
+        let len_in = seg_chord_len(prev.0, prev.1);
+        if len_in >= 6.5 * scale {
+            for &k in &[2usize, 3usize] {
+                if i + k >= draw.len() {
+                    continue;
+                }
+                let next = draw[i + k];
+                let len_out = seg_chord_len(next.0, next.1);
+                if len_out < 6.5 * scale {
+                    continue;
+                }
+                let t_in = end_tangent(prev.0, prev.1);
+                let t_out = start_tangent(next.0, next.1);
+                if t_in.0 * t_out.0 + t_in.1 * t_out.1 < 0.90 {
+                    continue;
+                }
+                let p_prev = prev.0;
+                let a = draw[i].0;
+                let Some(c) = seg_end(draw[i + k - 1].1) else {
+                    continue;
+                };
+                let Some(p_next) = seg_end(next.1) else {
+                    continue;
+                };
+                if point_to_line_dist(a, p_prev, p_next) > 1.6 * scale
+                    || point_to_line_dist(c, p_prev, p_next) > 1.6 * scale
+                {
+                    continue;
+                }
+                let chord = (c.0 - a.0).hypot(c.1 - a.1);
+                if chord > 15.0 * scale {
+                    continue;
+                }
+                let total_len: f64 = draw[i..i + k]
+                    .iter()
+                    .map(|&(p0, s)| seg_chord_len(p0, s))
+                    .sum();
+                if total_len > 26.0 * scale {
+                    continue;
+                }
+                let mut max_h = 0.0f64;
+                for &(p0, s) in &draw[i..i + k] {
+                    for pt in sample_seg(p0, s) {
+                        max_h = max_h.max(point_to_line_dist(pt, a, c));
+                    }
+                }
+                if max_h >= 0.45 * scale && max_h <= 5.5 * scale {
+                    out.push((a, RawSeg::Line(c)));
+                    i += k;
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if !replaced {
+            out.push(draw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Smooths contiguous runs of alternating sharp micro-segments (`\/\/\/` melted-halftone
+/// sawtooth teeth) using `rdp_simplify`, without touching long folds, cuff ribs, smooth
+/// curves, or single large spikes (such as hair tips or Godzilla dorsal fins).
+fn smooth_alternating_sawtooth(
+    draw: Vec<((f64, f64), RawSeg)>,
+    tol: f64,
+) -> Vec<((f64, f64), RawSeg)> {
+    let n = draw.len();
+    if n < 3 {
+        return draw;
+    }
+    let scale = (tol / 0.75).clamp(0.75, 2.5);
+    let max_seg = 8.5 * scale;
+    let lens: Vec<f64> = draw.iter().map(|&(p0, s)| seg_chord_len(p0, s)).collect();
+    let mut turns = vec![0.0f64; n];
+    for j in 1..n {
+        let ta = end_tangent(draw[j - 1].0, draw[j - 1].1);
+        let tb = start_tangent(draw[j].0, draw[j].1);
+        let cross = ta.0 * tb.1 - ta.1 * tb.0;
+        let dot = ta.0 * tb.0 + ta.1 * tb.1;
+        turns[j] = cross.atan2(dot).to_degrees();
+    }
+
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if lens[i] > max_seg {
+            out.push(draw[i]);
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < n && lens[end] <= max_seg {
+            end += 1;
+        }
+        // Scan within [i..end) for maximal sub-runs of >=3 segments with alternating sharp turns.
+        let mut sub_start = i;
+        while sub_start < end {
+            let mut sub_end = sub_start + 1;
+            let mut saw_alt = false;
+            if sub_start + 2 < end {
+                let mut k = sub_start + 1;
+                while k + 1 < end {
+                    let t0 = turns[k];
+                    let t1 = turns[k + 1];
+                    if t0.abs() >= 28.0 && t1.abs() >= 28.0 && t0 * t1 < 0.0 {
+                        saw_alt = true;
+                        sub_end = k + 2;
+                        k += 1;
+                    } else if saw_alt {
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if saw_alt && sub_end - sub_start >= 3 {
+                let mut pts = Vec::with_capacity(sub_end - sub_start + 1);
+                pts.push(draw[sub_start].0);
+                for j in sub_start..sub_end {
+                    if let Some(p_end) = seg_end(draw[j].1) {
+                        pts.push(p_end);
+                    }
+                }
+                let simp = rdp_simplify(&pts, 2.6 * scale);
+                if simp.len() >= 2 && simp.len() < pts.len() {
+                    for win in simp.windows(2) {
+                        out.push((win[0], RawSeg::Line(win[1])));
+                    }
+                    sub_start = sub_end;
+                    continue;
+                }
+            }
+            out.push(draw[sub_start]);
+            sub_start += 1;
+        }
+        i = end;
+    }
+    out
+}
+
 fn promote_subpath(sub: &Subpath, cfg: &SvgPostConfig, stats: &mut SvgPostStats) -> String {
     let Some(RawSeg::Move(start)) = sub.segs.first().copied() else {
         return String::new();
@@ -493,6 +659,12 @@ fn promote_subpath(sub: &Subpath, cfg: &SvgPostConfig, stats: &mut SvgPostStats)
         return String::new();
     }
 
+    draw = shave_collinear_thorns(draw, cfg.line_fit_tolerance);
+    draw = smooth_alternating_sawtooth(draw, cfg.line_fit_tolerance);
+    if draw.is_empty() {
+        return String::new();
+    }
+
     // 1. Detect hard corners between consecutive segments based on local tangent turn angle.
     let m = draw.len();
     let mut is_corner = vec![false; m + 1];
@@ -501,6 +673,15 @@ fn promote_subpath(sub: &Subpath, cfg: &SvgPostConfig, stats: &mut SvgPostStats)
     for idx in 1..m {
         let (p0_a, sa) = draw[idx - 1];
         let (p0_b, sb) = draw[idx];
+        let len_a = seg_chord_len(p0_a, sa);
+        let len_b = seg_chord_len(p0_b, sb);
+        if len_a <= 5.0 && len_b <= 5.0 {
+            if let Some(end_b) = seg_end(sb) {
+                if point_to_line_dist(p0_b, p0_a, end_b) <= cfg.line_fit_tolerance {
+                    continue;
+                }
+            }
+        }
         let ta = end_tangent(p0_a, sa);
         let tb = start_tangent(p0_b, sb);
         let cross = ta.0 * tb.1 - ta.1 * tb.0;
@@ -527,9 +708,16 @@ fn promote_subpath(sub: &Subpath, cfg: &SvgPostConfig, stats: &mut SvgPostStats)
         for &(p0, s) in slice {
             dense.extend(sample_seg(p0, s));
         }
+        let end_pt = *dense.last().unwrap();
+        let chord_len = (end_pt.0 - run_start.0).hypot(end_pt.1 - run_start.1);
+        let eff_tol = if chord_len >= 28.0 {
+            cfg.line_fit_tolerance
+                .max((chord_len * 0.015).min(cfg.line_fit_tolerance * 2.0))
+        } else {
+            cfg.line_fit_tolerance
+        };
         let has_curve = slice.iter().any(|&(_, s)| matches!(s, RawSeg::Cubic(..) | RawSeg::Quad(..)));
-        if has_curve && is_straight_run(&dense, cfg.line_fit_tolerance, cfg.min_line_len) {
-            let end_pt = *dense.last().unwrap();
+        if has_curve && is_straight_run(&dense, eff_tol, cfg.min_line_len) {
             out_segs.push(RawSeg::Line(end_pt));
             stats.promoted_lines += 1;
         } else {
@@ -840,5 +1028,56 @@ mod tests {
         assert_eq!(stats.unique_colors_after, 1, "near-identical oranges must merge via OKLab ΔE");
         assert!(stats.promoted_lines >= 1, "wobbly top edge must be promoted to pure L");
         assert!(out.contains("L55 10") && !out.contains("C25"), "got: {out}");
+    }
+
+    #[test]
+    fn shaves_collinear_micro_thorn_off_straight_drawstring_edge() {
+        // Straight vertical edge y=0..100 with a 3px triangular thorn jutting out at y=45..52.
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120"><path d="M50 0 L50 45 L53 48.5 L50 52 L50 100 L60 100 L60 0Z" fill="#101010"/></svg>"##;
+        let cfg = SvgPostConfig {
+            line_fit_tolerance: 0.75,
+            min_line_len: 4.0,
+            ..SvgPostConfig::default()
+        };
+        let (out, _stats) = optimize_svg_geometry_and_colors(svg, &cfg);
+        assert!(
+            !out.contains("53 ") && !out.contains("L53"),
+            "3px micro-thorn along drawstring edge must be shaved cleanly, got: {out}"
+        );
+        assert!(out.contains("L50 100"), "straight vertical edge must stay clean, got: {out}");
+    }
+
+    #[test]
+    fn smooths_alternating_halftone_sawtooth_without_touching_large_spike() {
+        // Alternating 4px sawtooth (x=10..30) followed by a large 20px intentional spike (x=50..60).
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120"><path d="M0 50 L10 50 L13 47.5 L16 50 L19 47.5 L22 50 L25 47.5 L28 50 L50 50 L55 30 L60 50 L100 50 L100 90 L0 90Z" fill="#080808"/></svg>"##;
+        let cfg = SvgPostConfig {
+            line_fit_tolerance: 0.75,
+            min_line_len: 4.0,
+            ..SvgPostConfig::default()
+        };
+        let (out, _stats) = optimize_svg_geometry_and_colors(svg, &cfg);
+        assert!(
+            !out.contains("47.5"),
+            "alternating melted-halftone sawtooth must be smoothed out, got: {out}"
+        );
+        assert!(
+            out.contains("55 30"),
+            "large 20px intentional spike must remain intact, got: {out}"
+        );
+    }
+
+    #[test]
+    fn preserves_clean_circle_and_short_curves() {
+        // Quarter-circle arc and smooth cubic should not collapse into straight diagonal chords.
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120"><path d="M60 10 C87.6 10 110 32.4 110 60 C110 87.6 87.6 110 60 110 C32.4 110 10 87.6 10 60 C10 32.4 32.4 10 60 10Z" fill="#306090"/></svg>"##;
+        let cfg = SvgPostConfig {
+            line_fit_tolerance: 0.75,
+            min_line_len: 4.0,
+            ..SvgPostConfig::default()
+        };
+        let (out, stats) = optimize_svg_geometry_and_colors(svg, &cfg);
+        assert_eq!(stats.promoted_lines, 0, "circle arcs must stay curved");
+        assert!(out.contains('C'), "circle must retain cubic commands, got: {out}");
     }
 }
