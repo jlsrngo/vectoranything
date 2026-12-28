@@ -198,7 +198,11 @@ impl TraceParams {
             restore: Some(logo::RestoreParams::default()),
             check_step: 0.15,
             upright: snap,
-            loose: if self.mode == Mode::BlackAndWhite { 1.0 - unit(self.paths, 0.5) } else { 0.0 },
+            loose: if self.mode == Mode::BlackAndWhite {
+                1.0 - unit(self.paths, 0.5)
+            } else {
+                (1.0 - unit(self.paths, 0.5)) * 0.72
+            },
             ..logo::Style::default()
         }
     }

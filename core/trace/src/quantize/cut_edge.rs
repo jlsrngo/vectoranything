@@ -144,9 +144,9 @@ impl Changes {
 }
 
 /// The most colors (Color) or grays (Grayscale) a palette may ask for to have its blend pixels
-/// settled by [`settled_wide`] rather than [`settled`]. The limited-color presets ask for 3 to 16
-/// colors.
-const LIMITED_COLORS: u32 = 16;
+/// settled by [`settled_wide`] rather than [`settled`]. Raised to 32 so rich comic/illustration
+/// palettes (17–32 colors) also receive wide anti-aliasing fringe removal.
+const LIMITED_COLORS: u32 = 32;
 
 /// Whether a trace with `params` settles its blend pixels with [`settled_wide`]: Grayscale, and
 /// Color with a Limited palette, of at most [`LIMITED_COLORS`] colors.

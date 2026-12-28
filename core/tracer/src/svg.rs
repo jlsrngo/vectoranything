@@ -11,11 +11,11 @@ use crate::{PaletteSwatch, TraceOutput};
 /// Serializes a `TraceResult` into a standalone pure SVG document (no `<image>`).
 pub fn serialize(result: &TraceResult, width: u32, height: u32, transparent: bool) -> TraceOutput {
     let mut defs = String::new();
-    let mut body = String::new();
     let mut color_pixels: HashMap<[u8; 3], usize> = HashMap::new();
     let mut total_pixels: usize = 0;
     let mut grad_id = 0usize;
 
+    let mut elements: Vec<String> = Vec::with_capacity(result.paths.len());
     for tp in &result.paths {
         *color_pixels.entry(tp.color).or_default() += tp.pixels;
         total_pixels += tp.pixels;
@@ -29,32 +29,63 @@ pub fn serialize(result: &TraceResult, width: u32, height: u32, transparent: boo
             hex_color(tp.color)
         };
 
+        let mut el = String::new();
         if let Some(stroke_w) = tp.stroke {
             let d = path_to_d(&tp.path);
-            if d.is_empty() {
-                continue;
+            if !d.is_empty() {
+                let cap = if tp.square_caps { "square" } else { "round" };
+                let _ = write!(
+                    el,
+                    r#"<path d="{d}" fill="none" stroke="{}" stroke-width="{}" stroke-linecap="{cap}" stroke-linejoin="round"/>"#,
+                    hex_color(tp.color),
+                    fmt_num(stroke_w.max(0.25))
+                );
             }
-            let cap = if tp.square_caps { "square" } else { "round" };
-            let _ = write!(
-                body,
-                r#"<path d="{d}" fill="none" stroke="{}" stroke-width="{}" stroke-linecap="{cap}" stroke-linejoin="round"/>"#,
-                hex_color(tp.color),
-                fmt_num(stroke_w.max(0.25))
-            );
+            elements.push(el);
             continue;
         }
 
         if let Some(shape) = tp.shape {
-            if write_shape(&mut body, shape, &fill_attr) {
+            if write_shape(&mut el, shape, &fill_attr) {
+                elements.push(el);
                 continue;
             }
         }
 
         let d = path_to_d(&tp.path);
-        if d.is_empty() {
-            continue;
+        if !d.is_empty() {
+            let _ = write!(el, r#"<path d="{d}" fill="{fill_attr}"/>"#);
         }
-        let _ = write!(body, r#"<path d="{d}" fill="{fill_attr}"/>"#);
+        elements.push(el);
+    }
+
+    let mut body = String::new();
+    let has_groups = result.parents.len() == result.paths.len()
+        && result.parents.iter().any(Option::is_some);
+    if has_groups {
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); result.paths.len()];
+        let mut roots: Vec<usize> = Vec::new();
+        for (i, &parent) in result.parents.iter().enumerate() {
+            if let Some(p) = parent.filter(|&p| p < result.paths.len() && p != i) {
+                children[p].push(i);
+            } else {
+                roots.push(i);
+            }
+        }
+        let mut visited = vec![false; result.paths.len()];
+        for root in roots {
+            emit_grouped(root, &elements, &children, &mut visited, &mut body);
+        }
+        // Guard against any hypothetical cycle in parents.
+        for i in 0..result.paths.len() {
+            if !visited[i] {
+                body.push_str(&elements[i]);
+            }
+        }
+    } else {
+        for el in &elements {
+            body.push_str(el);
+        }
     }
 
     let mut svg = String::with_capacity(defs.len() + body.len() + 160);
@@ -97,6 +128,30 @@ pub fn serialize(result: &TraceResult, width: u32, height: u32, transparent: boo
         transparent,
         palette,
     }
+}
+
+fn emit_grouped(
+    idx: usize,
+    elements: &[String],
+    children: &[Vec<usize>],
+    visited: &mut [bool],
+    out: &mut String,
+) {
+    if visited[idx] {
+        return;
+    }
+    visited[idx] = true;
+    let kids = &children[idx];
+    if kids.is_empty() {
+        out.push_str(&elements[idx]);
+        return;
+    }
+    out.push_str("<g>");
+    out.push_str(&elements[idx]);
+    for &c in kids {
+        emit_grouped(c, elements, children, visited, out);
+    }
+    out.push_str("</g>");
 }
 
 fn write_gradient_def(out: &mut String, id: &str, grad: &TracedGradient) {

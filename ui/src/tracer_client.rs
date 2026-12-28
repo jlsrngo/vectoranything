@@ -1,8 +1,24 @@
 #[cfg(feature = "engine")]
-pub use tracer::{PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, target_dimensions};
+pub use tracer::{
+    ClipenPipelineOutput, ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint,
+    LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch,
+    Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
+    append_text_elements_to_svg, dehalo_before_trace, discover_local_fonts, find_clipen_binary,
+    format_hex, match_and_outline_text, match_and_outline_text_with_mode, nearest_svg_fill_hex,
+    paint_and_weld_at, parse_hex, pick_color_at, probe_vlm_endpoint, run_clipen_vlm_pipeline,
+    sample_ocr_box_colors, target_dimensions,
+};
 
 #[cfg(not(feature = "engine"))]
-pub use stub_types::{PaletteSwatch, Preset, TraceOutput, TraceSettings, UiMode, target_dimensions};
+pub use stub_types::{
+    ClipenPipelineOutput, ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint,
+    LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch,
+    Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
+    append_text_elements_to_svg, dehalo_before_trace, discover_local_fonts, find_clipen_binary,
+    format_hex, match_and_outline_text, match_and_outline_text_with_mode, nearest_svg_fill_hex,
+    paint_and_weld_at, parse_hex, pick_color_at, probe_vlm_endpoint, run_clipen_vlm_pipeline,
+    sample_ocr_box_colors, target_dimensions,
+};
 
 #[cfg(not(feature = "engine"))]
 mod stub_types {
@@ -19,6 +35,30 @@ mod stub_types {
                 UiMode::Color => "Warna",
                 UiMode::Gray => "Abu-abu",
                 UiMode::Bw => "Hitam putih",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum ColorMerge {
+        Ringan,
+        #[default]
+        Sedang,
+        Maksimal,
+    }
+
+    impl ColorMerge {
+        pub const ALL: &'static [ColorMerge] = &[
+            ColorMerge::Ringan,
+            ColorMerge::Sedang,
+            ColorMerge::Maksimal,
+        ];
+
+        pub fn label(self) -> &'static str {
+            match self {
+                ColorMerge::Ringan => "Ringan",
+                ColorMerge::Sedang => "Sedang",
+                ColorMerge::Maksimal => "Maksimal",
             }
         }
     }
@@ -55,48 +95,63 @@ mod stub_types {
             match self {
                 Preset::Logo => TraceSettings {
                     mode: UiMode::Color,
-                    colors: 7,
-                    detail: 76,
-                    smoothing: 40,
+                    colors: 8,
+                    detail: 78,
+                    smoothing: 36,
                     threshold: 55,
                     remove_bg: true,
                     tol: 38,
+                    gradients: false,
+                    centerline: false,
+                    color_merge: ColorMerge::Maksimal,
                 },
                 Preset::Ilustrasi => TraceSettings {
                     mode: UiMode::Color,
-                    colors: 12,
-                    detail: 68,
-                    smoothing: 52,
+                    colors: 14,
+                    detail: 72,
+                    smoothing: 48,
                     threshold: 55,
                     remove_bg: false,
                     tol: 34,
+                    gradients: true,
+                    centerline: false,
+                    color_merge: ColorMerge::Sedang,
                 },
                 Preset::Photo => TraceSettings {
                     mode: UiMode::Color,
-                    colors: 18,
-                    detail: 74,
-                    smoothing: 46,
+                    colors: 28,
+                    detail: 76,
+                    smoothing: 44,
                     threshold: 55,
                     remove_bg: false,
                     tol: 34,
+                    gradients: true,
+                    centerline: false,
+                    color_merge: ColorMerge::Ringan,
                 },
                 Preset::Lineart => TraceSettings {
                     mode: UiMode::Bw,
                     colors: 2,
-                    detail: 82,
+                    detail: 84,
                     smoothing: 22,
-                    threshold: 58,
+                    threshold: 55,
                     remove_bg: true,
                     tol: 40,
+                    gradients: false,
+                    centerline: false,
+                    color_merge: ColorMerge::Sedang,
                 },
                 Preset::Stiker => TraceSettings {
                     mode: UiMode::Color,
-                    colors: 8,
-                    detail: 72,
-                    smoothing: 64,
+                    colors: 10,
+                    detail: 74,
+                    smoothing: 58,
                     threshold: 55,
                     remove_bg: true,
                     tol: 38,
+                    gradients: true,
+                    centerline: false,
+                    color_merge: ColorMerge::Maksimal,
                 },
             }
         }
@@ -111,6 +166,9 @@ mod stub_types {
         pub threshold: u32,
         pub remove_bg: bool,
         pub tol: u32,
+        pub gradients: bool,
+        pub centerline: bool,
+        pub color_merge: ColorMerge,
     }
 
     impl Default for TraceSettings {
@@ -141,6 +199,242 @@ mod stub_types {
     pub fn target_dimensions(nw: u32, nh: u32, _detail: u32) -> (u32, u32) {
         (nw.min(800), nh.min(800))
     }
+
+    pub fn parse_hex(hex: &str) -> Option<[u8; 3]> {
+        let h = hex.trim().trim_start_matches('#');
+        if h.len() != 6 {
+            return None;
+        }
+        Some([
+            u8::from_str_radix(&h[0..2], 16).ok()?,
+            u8::from_str_radix(&h[2..4], 16).ok()?,
+            u8::from_str_radix(&h[4..6], 16).ok()?,
+        ])
+    }
+
+    pub fn format_hex(rgb: [u8; 3]) -> String {
+        format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+    }
+
+    pub fn pick_color_at(
+        _flat_rgba: &[u8],
+        _ink_rgba: Option<&[u8]>,
+        _width: u32,
+        _height: u32,
+        _x: u32,
+        _y: u32,
+    ) -> Option<[u8; 3]> {
+        None
+    }
+
+    pub fn paint_and_weld_at(
+        _flat_rgba: &mut [u8],
+        _ink_rgba: Option<&[u8]>,
+        _width: u32,
+        _height: u32,
+        _x: u32,
+        _y: u32,
+        _target_rgb: [u8; 3],
+        _tolerance: f32,
+    ) -> usize {
+        0
+    }
+
+    pub fn dehalo_before_trace(
+        _ai_rgba: &mut [u8],
+        _width: u32,
+        _height: u32,
+        _orig: Option<(&[u8], u32, u32)>,
+    ) -> usize {
+        0
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum OcrOutputMode {
+        #[default]
+        Curve,
+        Text,
+    }
+
+    impl OcrOutputMode {
+        pub const ALL: &'static [OcrOutputMode] = &[OcrOutputMode::Curve, OcrOutputMode::Text];
+
+        pub fn label(self) -> &'static str {
+            match self {
+                OcrOutputMode::Curve => "Kurva",
+                OcrOutputMode::Text => "Teks",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct OcrTextElement {
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+        pub text: String,
+        pub fill_hex: String,
+        pub cover_bg_hex: Option<String>,
+        pub font_family: String,
+        pub font_weight: &'static str,
+        pub font_style: &'static str,
+        pub font_size: f64,
+    }
+
+    pub fn append_text_elements_to_svg(svg: &str, _elements: &[OcrTextElement]) -> String {
+        svg.to_string()
+    }
+
+    pub fn sample_ocr_box_colors(
+        _rgba: &[u8],
+        _src_w: u32,
+        _src_h: u32,
+        _bx: u32,
+        _by: u32,
+        _bw: u32,
+        _bh: u32,
+    ) -> (String, Option<String>) {
+        ("#111111".to_string(), None)
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct FontStyleHint {
+        pub is_bold: Option<bool>,
+        pub is_italic: Option<bool>,
+        pub is_serif: Option<bool>,
+        pub is_mono: Option<bool>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct LocalFontFace;
+
+    #[derive(Debug, Clone)]
+    pub struct TextCurvePath;
+
+    #[derive(Debug, Clone)]
+    pub struct MatchedCurveText {
+        pub path: TextCurvePath,
+        pub cover_bg_hex: Option<String>,
+        pub matched_family: String,
+        pub pixel_iou: f32,
+    }
+
+    pub fn append_text_curves_to_svg(svg: &str, _paths: &[TextCurvePath]) -> String {
+        svg.to_string()
+    }
+
+    pub fn discover_local_fonts(_extra_dir: Option<&std::path::Path>, _max_fonts: usize) -> Vec<LocalFontFace> {
+        Vec::new()
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum OcrMatchMode {
+        #[default]
+        Strict,
+        Closest,
+    }
+
+    impl OcrMatchMode {
+        pub const ALL: &'static [OcrMatchMode] = &[OcrMatchMode::Strict, OcrMatchMode::Closest];
+
+        pub fn label(self) -> &'static str {
+            match self {
+                OcrMatchMode::Strict => "Ketat",
+                OcrMatchMode::Closest => "Paling mirip",
+            }
+        }
+    }
+
+    pub fn nearest_svg_fill_hex(_svg: &str, target_hex: &str) -> String {
+        target_hex.to_string()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn match_and_outline_text(
+        _rgba: &[u8],
+        _src_w: u32,
+        _src_h: u32,
+        _bx: u32,
+        _by: u32,
+        _bw: u32,
+        _bh: u32,
+        _text: &str,
+        _hint: FontStyleHint,
+        _fonts: &[LocalFontFace],
+    ) -> Option<MatchedCurveText> {
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn match_and_outline_text_with_mode(
+        _rgba: &[u8],
+        _src_w: u32,
+        _src_h: u32,
+        _bx: u32,
+        _by: u32,
+        _bw: u32,
+        _bh: u32,
+        _text: &str,
+        _hint: FontStyleHint,
+        _fonts: &[LocalFontFace],
+        _mode: OcrMatchMode,
+        _preferred_families: &[String],
+    ) -> Option<MatchedCurveText> {
+        None
+    }
+
+    pub const DEFAULT_CLIPEN_VLM_URL: &str = "http://127.0.0.1:8080/v1/chat/completions";
+
+    #[derive(Debug, Clone)]
+    pub struct ClipenVlmConfig {
+        pub endpoint_url: String,
+        pub model_name: String,
+        pub clipen_bin: Option<std::path::PathBuf>,
+        pub isolate_foreground: bool,
+        pub enforce_gbnf_grammar: bool,
+        pub max_tokens: u32,
+        pub timeout_secs: u64,
+    }
+
+    impl Default for ClipenVlmConfig {
+        fn default() -> Self {
+            Self {
+                endpoint_url: DEFAULT_CLIPEN_VLM_URL.to_string(),
+                model_name: "qwen3-vl-2b-clipen".to_string(),
+                clipen_bin: None,
+                isolate_foreground: true,
+                enforce_gbnf_grammar: true,
+                max_tokens: 640,
+                timeout_secs: 120,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct ClipenPipelineOutput {
+        pub trace: TraceOutput,
+        pub dsl_code: String,
+        pub lint_summary: String,
+    }
+
+    pub fn find_clipen_binary(_extra_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    pub fn probe_vlm_endpoint(_endpoint_url: &str, _timeout_ms: u64) -> bool {
+        false
+    }
+
+    pub fn run_clipen_vlm_pipeline(
+        _rgba: &[u8],
+        _width: u32,
+        _height: u32,
+        _cfg: &ClipenVlmConfig,
+        _extra_bin_dir: Option<&std::path::Path>,
+    ) -> Result<ClipenPipelineOutput, String> {
+        Err("Engine Clipen tidak aktif pada build `--no-default-features`.".to_string())
+    }
 }
 
 pub trait TracerClient: Send + Sync {
@@ -151,6 +445,30 @@ pub trait TracerClient: Send + Sync {
         height: u32,
         settings: TraceSettings,
     ) -> Result<TraceOutput, String>;
+
+    fn trace_separated(
+        &self,
+        flat_rgba: &[u8],
+        _ink_rgba: &[u8],
+        width: u32,
+        height: u32,
+        settings: TraceSettings,
+        _ink_threshold: u8,
+    ) -> Result<TraceOutput, String> {
+        self.trace(flat_rgba, width, height, settings)
+    }
+
+    fn trace_raw(
+        &self,
+        flat_rgba: &[u8],
+        _ink_rgba: Option<&[u8]>,
+        width: u32,
+        height: u32,
+        settings: TraceSettings,
+        _ink_threshold: u8,
+    ) -> Result<TraceOutput, String> {
+        self.trace(flat_rgba, width, height, settings)
+    }
 }
 
 #[cfg(feature = "engine")]
@@ -166,6 +484,30 @@ impl TracerClient for RealTracer {
         settings: TraceSettings,
     ) -> Result<TraceOutput, String> {
         tracer::trace_rgba(rgba, width, height, settings)
+    }
+
+    fn trace_separated(
+        &self,
+        flat_rgba: &[u8],
+        ink_rgba: &[u8],
+        width: u32,
+        height: u32,
+        settings: TraceSettings,
+        ink_threshold: u8,
+    ) -> Result<TraceOutput, String> {
+        tracer::trace_separated_layers(flat_rgba, ink_rgba, width, height, settings, ink_threshold)
+    }
+
+    fn trace_raw(
+        &self,
+        flat_rgba: &[u8],
+        ink_rgba: Option<&[u8]>,
+        width: u32,
+        height: u32,
+        settings: TraceSettings,
+        ink_threshold: u8,
+    ) -> Result<TraceOutput, String> {
+        tracer::trace_raw_layers(flat_rgba, ink_rgba, width, height, settings, ink_threshold)
     }
 }
 

@@ -3,12 +3,63 @@
 //! Raster-to-SVG tracing backend with edge flood-fill background removal and pure SVG serialization.
 
 mod bg;
+mod cleanup;
+mod clipen_bridge;
+mod font_curves;
+mod paint;
 mod svg;
+mod text_curves;
+mod vlm_client;
+
+pub use clipen_bridge::{
+    CLIPEN_PIPE_GBNF, ClipenEvalResult, eval_clipen_dsl, find_clipen_binary,
+    shift_clipen_at_coords, validate_clipen_gbnf,
+};
+pub use vlm_client::{
+    CLIPEN_VLM_SYSTEM_PROMPT, CLIPEN_VLM_USER_PROMPT, ClipenPipelineOutput, ClipenVlmConfig,
+    DEFAULT_CLIPEN_VLM_URL, isolate_primary_object_rgba, prepare_clipen_artboard_256,
+    probe_vlm_endpoint, run_clipen_vlm_pipeline, strip_markdown_fences,
+};
+pub use font_curves::{
+    CLOSEST_MIN_PIXEL_IOU, CURVE_MIN_PIXEL_IOU, FontStyleHint, LocalFontFace, MatchedCurveText,
+    OcrMatchMode, discover_local_fonts, extract_source_text_mask, extract_text_outline_commands,
+    extract_text_outline_with_tracking, inspect_font_face, match_and_outline_text,
+    match_and_outline_text_with_mode, rasterize_outline_mask,
+};
+pub use paint::{format_hex, paint_and_weld_at, parse_hex, pick_color_at};
+pub use text_curves::{
+    CurveCmd, OcrOutputMode, OcrTextElement, TextCurvePath, append_text_curves_to_svg,
+    append_text_elements_to_svg, nearest_svg_fill_hex, render_text_curves_group,
+    render_text_elements_group, sample_ocr_box_colors,
+};
+
+/// Cleans upscale-introduced bright overshoots, dark fringes, and `A <-> B` edge
+/// bleeds before tracing or OCR without hardcoded color lists.
+///
+/// When `orig` (the pre-AI source RGBA buffer) is provided, only novel artifact
+/// colors absent from the local source patch are snapped back. Without `orig`,
+/// a conservative structural edge/blob pass is used instead.
+pub fn dehalo_before_trace(
+    ai_rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    orig: Option<(&[u8], u32, u32)>,
+) -> usize {
+    let (w, h) = (width as usize, height as usize);
+    let dh = match orig {
+        Some((orig_rgba, ow, oh)) => {
+            cleanup::dehalo_against_original(ai_rgba, w, h, orig_rgba, ow as usize, oh as usize)
+        }
+        None => cleanup::dehalo_structural(ai_rgba, w, h),
+    };
+    dh + cleanup::guard_neutral_ink_white_aa(ai_rgba, w, h)
+}
 
 use trace::{Method, Mode, Palette, Raster, TraceError, TraceParams, trace_within};
 
-/// Cap anchor points so huge noisy photos fail cleanly instead of freezing the UI.
-const MAX_ANCHORS: usize = 250_000;
+/// Cap anchor points so huge noisy photos fail cleanly instead of freezing the UI,
+/// while leaving ample headroom for 2× AI-upscaled detailed illustrations.
+const MAX_ANCHORS: usize = 500_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiMode {
@@ -67,49 +118,93 @@ impl Preset {
         match self {
             Preset::Logo => TraceSettings {
                 mode: UiMode::Color,
-                colors: 7,
-                detail: 76,
-                smoothing: 40,
+                colors: 8,
+                detail: 78,
+                smoothing: 36,
                 threshold: 55,
                 remove_bg: true,
                 tol: 38,
+                gradients: false,
+                centerline: false,
+                color_merge: ColorMerge::Maksimal,
             },
             Preset::Ilustrasi => TraceSettings {
                 mode: UiMode::Color,
-                colors: 12,
-                detail: 68,
-                smoothing: 52,
+                colors: 14,
+                detail: 72,
+                smoothing: 48,
                 threshold: 55,
                 remove_bg: false,
                 tol: 34,
+                gradients: true,
+                centerline: false,
+                color_merge: ColorMerge::Sedang,
             },
             Preset::Photo => TraceSettings {
                 mode: UiMode::Color,
-                colors: 18,
-                detail: 74,
-                smoothing: 46,
+                colors: 28,
+                detail: 76,
+                smoothing: 44,
                 threshold: 55,
                 remove_bg: false,
                 tol: 34,
+                gradients: true,
+                centerline: false,
+                color_merge: ColorMerge::Ringan,
             },
             Preset::Lineart => TraceSettings {
                 mode: UiMode::Bw,
                 colors: 2,
-                detail: 82,
+                detail: 84,
                 smoothing: 22,
                 threshold: 55,
                 remove_bg: true,
                 tol: 40,
+                gradients: false,
+                centerline: false,
+                color_merge: ColorMerge::Sedang,
             },
             Preset::Stiker => TraceSettings {
                 mode: UiMode::Color,
-                colors: 8,
-                detail: 72,
-                smoothing: 64,
+                colors: 10,
+                detail: 74,
+                smoothing: 58,
                 threshold: 55,
                 remove_bg: true,
                 tol: 38,
+                gradients: true,
+                centerline: false,
+                color_merge: ColorMerge::Maksimal,
             },
+        }
+    }
+}
+
+/// Controls how aggressively similar minority shades inside each ink-bounded
+/// region are unified into the region's dominant swatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorMerge {
+    /// Conservative: keeps subtle cel-shading shadows intact.
+    Ringan,
+    /// Balanced default: eliminates cheek/nose seams while keeping clear shadows.
+    #[default]
+    Sedang,
+    /// Flat poster/sticker style: absorbs wider same-hue shadow bands (up to ~42%).
+    Maksimal,
+}
+
+impl ColorMerge {
+    pub const ALL: &'static [ColorMerge] = &[
+        ColorMerge::Ringan,
+        ColorMerge::Sedang,
+        ColorMerge::Maksimal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorMerge::Ringan => "Ringan",
+            ColorMerge::Sedang => "Sedang",
+            ColorMerge::Maksimal => "Maksimal",
         }
     }
 }
@@ -123,6 +218,12 @@ pub struct TraceSettings {
     pub threshold: u32,
     pub remove_bg: bool,
     pub tol: u32,
+    /// Detect smooth linear gradients instead of banded color strips.
+    pub gradients: bool,
+    /// Trace thin B&W line art as editable stroked centerlines.
+    pub centerline: bool,
+    /// Per-ink-region similar-color merging strength.
+    pub color_merge: ColorMerge,
 }
 
 impl Default for TraceSettings {
@@ -133,7 +234,7 @@ impl Default for TraceSettings {
 
 impl TraceSettings {
     pub fn clamped(mut self) -> Self {
-        self.colors = self.colors.clamp(2, 24);
+        self.colors = self.colors.clamp(2, 64);
         self.detail = self.detail.clamp(10, 100);
         self.smoothing = self.smoothing.clamp(0, 100);
         self.threshold = self.threshold.clamp(15, 85);
@@ -161,13 +262,13 @@ pub struct TraceOutput {
     pub palette: Vec<PaletteSwatch>,
 }
 
-/// Computes target working dimensions matching the front end's `preparePixels`.
+/// Computes target working dimensions for tracing.
 pub fn target_dimensions(nw: u32, nh: u32, detail: u32) -> (u32, u32) {
     if nw == 0 || nh == 0 {
         return (0, 0);
     }
     let detail_f = detail.clamp(10, 100) as f64;
-    let max_side = (560.0 + (detail_f / 100.0) * 880.0).round();
+    let max_side = (600.0 + (detail_f / 100.0) * 1000.0).round();
     let n_max = nw.max(nh) as f64;
     let scale = if n_max > max_side {
         max_side / n_max
@@ -196,14 +297,14 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
     // B&W line art needs tighter path fidelity, lower noise cutoff, and sharper corners
     // so fine details (pine needles, holly tips, tiny floral cutouts) don't merge or vanish.
     let (paths, corners, noise) = if s.mode == UiMode::Bw {
-        let p = (56.0 + detail * 0.34 - smoothing * 0.14).clamp(35.0, 92.0);
+        let p = (58.0 + detail * 0.34 - smoothing * 0.14).clamp(35.0, 94.0);
         let c = (92.0 - smoothing * 0.45).clamp(35.0, 96.0);
         let n = (8.0 - (detail - 10.0) * 0.08).round().clamp(1.0, 10.0) as u32;
         (p, c, n)
     } else {
-        let p = (32.0 + detail * 0.42 - smoothing * 0.14).clamp(15.0, 82.0);
+        let p = (34.0 + detail * 0.50 - smoothing * 0.14).clamp(15.0, 92.0);
         let c = (88.0 - smoothing * 0.52).clamp(25.0, 92.0);
-        let n = (24.0 - (detail - 10.0) * 0.22).round().clamp(3.0, 28.0) as u32;
+        let n = (22.0 - (detail - 10.0) * 0.20).round().clamp(2.0, 26.0) as u32;
         (p, c, n)
     };
     let threshold = ((s.threshold as f64 / 100.0) * 255.0).round().clamp(1.0, 254.0) as u8;
@@ -218,32 +319,41 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
     // For B&W and Logo modes, `ignore_white: true` with `ignore_background: false` drops
     // both outer white AND inner white cutouts (letters, stars) as true transparent holes.
     let drop_white = s.remove_bg && (s.mode == UiMode::Bw || try_logo_mode);
+    let use_strokes = s.centerline && s.mode == UiMode::Bw;
+    // Respect exact color slider with Palette::Limited up to 48 colors (keeps settled_wide AA
+    // unmixing active up to 32 colors instead of exploding to 130+ noisy colors).
+    let palette = if s.mode == UiMode::Color && s.colors >= 49 {
+        Palette::FullTone
+    } else {
+        Palette::Limited
+    };
 
     TraceParams {
         mode,
         threshold,
-        palette: if s.mode == UiMode::Color && s.colors >= 16 {
-            Palette::Automatic
-        } else {
-            Palette::Limited
-        },
+        palette,
         colors: s.colors,
         color_detail: (detail * 0.9 + 10.0).clamp(20.0, 95.0),
         paths,
         corners,
         noise,
-        method: if s.colors >= 12 {
+        method: if s.mode == UiMode::Color && !try_logo_mode && s.colors >= 4 {
             Method::Overlapping
         } else {
             Method::Abutting
         },
         ignore_white: drop_white,
         ignore_background: false,
-        snap_curves_to_lines: try_logo_mode || (s.mode == UiMode::Bw && s.smoothing < 45),
-        shapes: s.mode != UiMode::Color || s.colors <= 10,
-        gradients: s.mode == UiMode::Color && s.colors >= 12 && !try_logo_mode,
+        snap_curves_to_lines: try_logo_mode
+            || (s.mode == UiMode::Bw && s.smoothing < 45)
+            || (s.mode == UiMode::Color && s.smoothing >= 20),
+        shapes: !use_strokes,
+        auto_grouping: true,
+        gradients: s.gradients && s.mode != UiMode::Bw && !try_logo_mode,
         fills: true,
-        strokes: false,
+        strokes: use_strokes,
+        stroke_width: if use_strokes { 14.0 } else { 10.0 },
+        variable_width: false,
         ..TraceParams::default()
     }
 }
@@ -254,6 +364,16 @@ pub fn trace_rgba(
     width: u32,
     height: u32,
     settings: TraceSettings,
+) -> Result<TraceOutput, String> {
+    trace_rgba_inner(rgba, width, height, settings, false)
+}
+
+fn trace_rgba_inner(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    settings: TraceSettings,
+    skip_dark_wall_merge: bool,
 ) -> Result<TraceOutput, String> {
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return Err("Ukuran gambar terlalu besar untuk diproses.".to_string());
@@ -275,7 +395,7 @@ pub fn trace_rgba(
 
     // Snap near-white/near-black JPEG & AI-denoiser residue on logo/B&W artwork so
     // backgrounds don't turn into off-white `#fdfefe` layers or extra dark palette bins.
-    if s.mode == UiMode::Bw || (s.mode == UiMode::Color && s.colors <= 8) {
+    if s.mode == UiMode::Bw || (s.mode == UiMode::Color && s.colors <= 8 && !s.gradients) {
         bg::snap_extremes(&mut data);
     }
 
@@ -314,12 +434,20 @@ pub fn trace_rgba(
         s
     };
 
-    // Try crisp Flat Logo pipeline first on low-color art BEFORE edge flood-fill,
+    // Try crisp Flat Logo pipeline first on low-color non-gradient art BEFORE edge flood-fill,
     // so anti-aliased edge pixels remain intact for sub-pixel curve fitting.
-    let try_logo = eff.mode == UiMode::Color && eff.colors <= 8 && (!eff.remove_bg || near_white_border);
+    let try_logo = eff.mode == UiMode::Color
+        && !eff.gradients
+        && eff.colors <= 8
+        && (!eff.remove_bg || near_white_border);
 
     let bg_removed_by_logo = eff.remove_bg && try_logo && near_white_border;
-    if eff.remove_bg && eff.mode != UiMode::Bw && !bg_removed_by_logo {
+    // On white-border color artwork (illustrations/stickers), let `core/trace` drop only the
+    // outer white background via `ignore_white + ignore_background` so AA edges stay intact
+    // and interior white fills (gloves, eyes, badges) remain solid white.
+    let bg_removed_by_trace =
+        eff.remove_bg && eff.mode == UiMode::Color && !try_logo && near_white_border;
+    if eff.remove_bg && eff.mode != UiMode::Bw && !bg_removed_by_logo && !bg_removed_by_trace {
         if bg::remove_edge_background(&mut data, width, height, eff.tol) {
             transparent = true;
         }
@@ -330,29 +458,31 @@ pub fn trace_rgba(
     }
 
     let raster = Raster::new(width, height, data).map_err(format_trace_error)?;
-    let params = to_trace_params(eff, try_logo);
-    let result = match trace_within(&raster, &params, MAX_ANCHORS) {
+    let mut params = to_trace_params(eff, try_logo);
+    if bg_removed_by_trace {
+        params.ignore_white = true;
+        params.ignore_background = true;
+    }
+    let cleaned_raster = clean_for_trace(&raster, &mut params, eff.color_merge, skip_dark_wall_merge);
+    let active_raster = cleaned_raster.as_ref().unwrap_or(&raster);
+    let result = match trace_within(active_raster, &params, MAX_ANCHORS) {
         Ok(res) => {
-            if bg_removed_by_logo {
+            if bg_removed_by_logo || bg_removed_by_trace {
                 transparent = true;
             }
             res
         }
         Err(TraceError::NotFlat { .. }) if try_logo => {
-            // Fall back to Color mode (applying edge flood-fill if the caller asked to drop bg).
-            let mut fallback_data = raster.rgba;
+            // Fall back to Color mode with outer white background removal if near-white border.
+            let mut fallback = to_trace_params(eff, false);
             if bg_removed_by_logo {
-                if bg::remove_edge_background(&mut fallback_data, width, height, eff.tol) {
-                    transparent = true;
-                }
-                let (still_opaque, _) = bg::alpha_summary(&fallback_data);
-                if !still_opaque {
-                    return Err("Semua piksel terhapus sebagai latar. Turunkan nilai toleransi latar.".to_string());
-                }
+                fallback.ignore_white = true;
+                fallback.ignore_background = true;
+                transparent = true;
             }
-            let fallback_raster = Raster::new(width, height, fallback_data).map_err(format_trace_error)?;
-            let fallback = to_trace_params(eff, false);
-            trace_within(&fallback_raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
+            let cleaned_fb = clean_for_trace(&raster, &mut fallback, eff.color_merge, skip_dark_wall_merge);
+            let fb_raster = cleaned_fb.as_ref().unwrap_or(&raster);
+            trace_within(fb_raster, &fallback, MAX_ANCHORS).map_err(format_trace_error)?
         }
         Err(err) => return Err(format_trace_error(err)),
     };
@@ -362,6 +492,236 @@ pub fn trace_rgba(
     }
 
     Ok(svg::serialize(&result, width, height, transparent || (eff.mode == UiMode::Bw && eff.remove_bg)))
+}
+
+/// Traces a pre-separated pair of RGBA8 layers (`flat_rgba` from `InkFlat`'s color head +
+/// `ink_rgba` from the boosted ink head) into a single clean 2-layer SVG:
+/// - `<g id="Warna">`: borderless fills with smoother curves and optional `<linearGradient>` shading
+///   (prevents soft coin/shadow ramps from cracking into jagged flat islands).
+/// - `<g id="Tinta">`: pure black ink outlines, cross-hatching, and small text traced with
+///   `snap_curves_to_lines` active for crisp straight strokes.
+pub fn trace_separated_layers(
+    flat_rgba: &[u8],
+    ink_rgba: &[u8],
+    width: u32,
+    height: u32,
+    settings: TraceSettings,
+    ink_threshold: u8,
+) -> Result<TraceOutput, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Dimensi gambar tidak valid.".to_string())?;
+    if flat_rgba.len() != expected || ink_rgba.len() != expected {
+        return Err("Data layer Warna/Tinta tidak lengkap.".to_string());
+    }
+
+    let s = settings.clamped();
+    let flat_settings = TraceSettings {
+        mode: UiMode::Color,
+        colors: if s.colors >= 14 {
+            s.colors.saturating_add(2).min(32)
+        } else {
+            s.colors
+        },
+        smoothing: s.smoothing.saturating_add(14).min(82),
+        detail: s.detail.min(90),
+        centerline: false,
+        ..s
+    };
+    let ink_settings = TraceSettings {
+        mode: UiMode::Bw,
+        threshold: ink_threshold.clamp(20, 80) as u32,
+        detail: s.detail.max(88),
+        smoothing: s.smoothing.clamp(12, 28), // keeps snap_curves_to_lines active for sharp text/stars
+        remove_bg: true,
+        gradients: false,
+        centerline: false,
+        ..s
+    };
+
+    let (w, h) = (width as usize, height as usize);
+    let mut ink_clean = ink_rgba.to_vec();
+    cleanup::close_small_ink_breaks_rgba(&mut ink_clean, w, h);
+
+    let mut flat_clean = flat_rgba.to_vec();
+    cleanup::consolidate_region_palettes(
+        &mut flat_clean,
+        &ink_clean,
+        w,
+        h,
+        flat_settings.colors,
+        s.color_merge,
+    );
+    cleanup::absorb_stray_islands_in_ink_regions(
+        &mut flat_clean,
+        &ink_clean,
+        w,
+        h,
+        flat_settings.colors,
+    );
+    cleanup::absorb_stray_islands_in_ink_regions(
+        &mut flat_clean,
+        &ink_clean,
+        w,
+        h,
+        flat_settings.colors,
+    );
+    cleanup::smooth_region_labels_inside_walls(
+        &mut flat_clean,
+        &ink_clean,
+        w,
+        h,
+        flat_settings.colors,
+    );
+
+    let flat_out = trace_rgba_inner(&flat_clean, width, height, flat_settings, true)?;
+    let ink_out = trace_rgba(&ink_clean, width, height, ink_settings)?;
+    Ok(combine_separated_svg(flat_out, ink_out, width, height))
+}
+
+/// Re-traces edited layer buffers directly without re-running automatic region merging,
+/// preserving exact manual color-picker / paint-bucket welds performed by the user.
+pub fn trace_raw_layers(
+    flat_rgba: &[u8],
+    ink_rgba: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    settings: TraceSettings,
+    ink_threshold: u8,
+) -> Result<TraceOutput, String> {
+    let s = settings.clamped();
+    let Some(ink) = ink_rgba else {
+        return trace_rgba_inner(flat_rgba, width, height, s, true);
+    };
+    let flat_settings = TraceSettings {
+        mode: UiMode::Color,
+        colors: if s.colors >= 14 {
+            s.colors.saturating_add(2).min(32)
+        } else {
+            s.colors
+        },
+        smoothing: s.smoothing.saturating_add(14).min(82),
+        detail: s.detail.min(90),
+        centerline: false,
+        ..s
+    };
+    let ink_settings = TraceSettings {
+        mode: UiMode::Bw,
+        threshold: ink_threshold.clamp(20, 80) as u32,
+        detail: s.detail.max(88),
+        smoothing: s.smoothing.clamp(12, 28),
+        remove_bg: true,
+        gradients: false,
+        centerline: false,
+        ..s
+    };
+    let flat_out = trace_rgba_inner(flat_rgba, width, height, flat_settings, true)?;
+    let ink_out = trace_rgba(ink, width, height, ink_settings)?;
+    Ok(combine_separated_svg(flat_out, ink_out, width, height))
+}
+
+fn combine_separated_svg(
+    flat_out: TraceOutput,
+    ink_out: TraceOutput,
+    width: u32,
+    height: u32,
+) -> TraceOutput {
+    let (flat_defs, flat_body) = split_svg_defs_and_body(&flat_out.svg);
+    let (_ink_defs, ink_body) = split_svg_defs_and_body(&ink_out.svg);
+
+    let mut combined = String::with_capacity(flat_defs.len() + flat_body.len() + ink_body.len() + 256);
+    use std::fmt::Write as _;
+    let _ = write!(
+        combined,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"#
+    );
+    if !flat_defs.is_empty() {
+        let _ = write!(combined, "<defs>{flat_defs}</defs>");
+    }
+    let _ = write!(combined, r#"<g id="Warna">{flat_body}</g><g id="Tinta">{ink_body}</g></svg>"#);
+
+    let mut palette = flat_out.palette;
+    palette.push(PaletteSwatch {
+        hex: "#000000".to_string(),
+        pct: 0.0,
+    });
+    let bytes = combined.len();
+    TraceOutput {
+        svg: combined,
+        width,
+        height,
+        colors: flat_out.colors.saturating_add(1),
+        paths: flat_out.paths + ink_out.paths,
+        shapes: flat_out.shapes + ink_out.shapes,
+        bytes,
+        transparent: flat_out.transparent,
+        palette,
+    }
+}
+
+fn split_svg_defs_and_body(svg: &str) -> (String, String) {
+    let Some(open_end) = svg.find('>') else {
+        return (String::new(), svg.to_string());
+    };
+    let Some(close_start) = svg.rfind("</svg>") else {
+        return (String::new(), svg[open_end + 1..].to_string());
+    };
+    let inner = &svg[open_end + 1..close_start];
+    if let Some(d_start) = inner.find("<defs>") {
+        if let Some(d_rel_end) = inner[d_start + 6..].find("</defs>") {
+            let d_end = d_start + 6 + d_rel_end;
+            let defs = inner[d_start + 6..d_end].to_string();
+            let body = format!("{}{}", &inner[..d_start], &inner[d_end + 7..]);
+            return (defs, body);
+        }
+    }
+    (String::new(), inner.to_string())
+}
+
+/// Runs dirty-ink charcoal absorption, twin-swatch merging, and two passes of
+/// original-pixel-guided AA sliver & false-hue cleanup for limited-color tracing.
+/// When swatches are merged, locks the surviving clean palette into `params` via
+/// `Palette::DocumentLibrary` so `trace_within` cannot regenerate discarded transition colors.
+fn clean_for_trace(
+    raster: &Raster,
+    params: &mut TraceParams,
+    color_merge: ColorMerge,
+    skip_dark_wall_merge: bool,
+) -> Option<Raster> {
+    if params.mode != Mode::Color || params.palette != Palette::Limited || params.colors < 3 {
+        return None;
+    }
+    let (w, h) = (raster.width as usize, raster.height as usize);
+    let mut q = trace::quantize(raster, params);
+    let initial_labels = q.labels.clone();
+    let merged = cleanup::merge_dirty_ink_and_twin_swatches(&mut q);
+    let reg_merged = if skip_dark_wall_merge {
+        0
+    } else {
+        cleanup::consolidate_quantized_by_dark_walls(&mut q, w, h, color_merge)
+    };
+    let a1 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
+    trace::denoise(&mut q.labels, w, h, params.noise as usize);
+    let a2 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
+    trace::denoise(&mut q.labels, w, h, params.noise as usize);
+
+    if merged > 0 {
+        let swatches = cleanup::surviving_swatches(&q);
+        if swatches.len() >= 2 {
+            params.palette = Palette::DocumentLibrary;
+            params.colors = swatches.len() as u32;
+            params.swatches = swatches;
+        }
+    }
+
+    let flat_interiors = !params.gradients;
+    if !flat_interiors && merged + reg_merged + a1 + a2 == 0 {
+        return None;
+    }
+    let cleaned_rgba =
+        cleanup::apply_cleaned_labels(&raster.rgba, &initial_labels, &q, w, h, flat_interiors);
+    Raster::new(raster.width, raster.height, cleaned_rgba).ok()
 }
 
 fn format_trace_error(err: TraceError) -> String {
@@ -447,10 +807,61 @@ mod tests {
     #[test]
     fn target_dimensions_respect_bounds() {
         let (w, h) = target_dimensions(4000, 2000, 68);
-        assert!(w <= 1200 && h < w);
+        assert!(w <= 1400 && h < w);
         let (w2, h2) = target_dimensions(100, 50, 68);
         assert_eq!(w2, 420);
         assert_eq!(h2, 210);
+        let (w3, _) = target_dimensions(4000, 2000, 100);
+        assert_eq!(w3, 1600);
+    }
+
+    #[test]
+    fn centerline_mode_traces_thin_lines_as_strokes() {
+        let (w, h) = (128u32, 128u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        // Draw a 4px wide diagonal stroke across white canvas.
+        for y in 20..108 {
+            for dx in 0..4u32 {
+                let x = (y + dx).min(w - 1);
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = 0;
+                rgba[i + 1] = 0;
+                rgba[i + 2] = 0;
+            }
+        }
+        let s = TraceSettings {
+            centerline: true,
+            ..Preset::Lineart.settings()
+        };
+        let out = trace_rgba(&rgba, w, h, s).unwrap();
+        assert!(out.svg.contains("stroke="), "expected centerline stroke path: {}", out.svg);
+    }
+
+    #[test]
+    fn gradient_mode_emits_linear_gradient_instead_of_bands() {
+        let (w, h) = (160u32, 160u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 20..140 {
+            for x in 20..140 {
+                let t = (x - 20) as f32 / 119.0;
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = (30.0 + 210.0 * t).round() as u8;
+                rgba[i + 1] = (90.0 + 90.0 * (1.0 - t)).round() as u8;
+                rgba[i + 2] = (230.0 - 180.0 * t).round() as u8;
+            }
+        }
+        let s = TraceSettings {
+            gradients: true,
+            colors: 8,
+            remove_bg: true,
+            ..Preset::Logo.settings()
+        };
+        let out = trace_rgba(&rgba, w, h, s).unwrap();
+        assert!(
+            out.svg.contains("<linearGradient"),
+            "expected <linearGradient> when gradients=true: {}",
+            &out.svg[..out.svg.len().min(300)]
+        );
     }
 
     #[test]
@@ -631,5 +1042,44 @@ mod tests {
         );
         assert!(out.svg.starts_with("<svg") && !out.svg.contains("<image"));
         assert!(out.shapes > 0 && out.colors >= 2);
+    }
+
+    #[test]
+    fn trace_separated_layers_emits_two_groups_and_hoists_defs() {
+        let (defs, body) = split_svg_defs_and_body(
+            r#"<svg width="10" height="10"><defs><linearGradient id="g1"/></defs><path d="M0 0h10v10H0z"/></svg>"#,
+        );
+        assert_eq!(defs, r#"<linearGradient id="g1"/>"#);
+        assert_eq!(body, r#"<path d="M0 0h10v10H0z"/>"#);
+
+        let (w, h) = (64u32, 64u32);
+        let mut flat = vec![255u8; (w * h * 4) as usize];
+        let mut ink = vec![255u8; (w * h * 4) as usize];
+        for y in 12..52 {
+            for x in 12..52 {
+                let p = ((y * w + x) * 4) as usize;
+                flat[p] = 240;
+                flat[p + 1] = 170;
+                flat[p + 2] = 60;
+                if y < 15 || y >= 49 || x < 15 || x >= 49 {
+                    ink[p] = 0;
+                    ink[p + 1] = 0;
+                    ink[p + 2] = 0;
+                }
+            }
+        }
+        let s = TraceSettings {
+            mode: UiMode::Color,
+            colors: 8,
+            detail: 85,
+            smoothing: 20,
+            remove_bg: false,
+            gradients: false,
+            ..TraceSettings::default()
+        };
+        let out = trace_separated_layers(&flat, &ink, w, h, s, 45).expect("2-layer trace");
+        assert!(out.svg.contains(r#"<g id="Warna">"#));
+        assert!(out.svg.contains(r#"<g id="Tinta">"#));
+        assert!(out.shapes >= 2 && out.bytes == out.svg.len());
     }
 }
