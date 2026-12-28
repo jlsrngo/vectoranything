@@ -38,12 +38,64 @@ pub struct ImageProfile {
     pub halo_edge_ratio: f32,
 }
 
+/// High-level pipeline route selected automatically by the Smart Router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RoutePreset {
+    /// Pure monochrome/line-art input routed through `LineArtContour` (+ optional `SpanArt`).
+    BwLineArt,
+    /// Flat solid-color logo/icon routed through `SpanArt` / `Upscale4xExternal` / `VectorRefine`.
+    FlatLogo,
+    /// Colored inked cartoon/illustration routed through `Restore1x` / `InkFlat` + selective `PathRefiner`.
+    Comic2Layer,
+    /// Natural photograph / continuous shading routed through `SpanPhoto` with SVG gradients preserved.
+    PhotoClean,
+    /// Already large and sharp: skip AI raster preprocessing and trace directly.
+    DirectTrace,
+}
+
+impl RoutePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            RoutePreset::BwLineArt => "Line Art B&W",
+            RoutePreset::FlatLogo => "Logo / Flat Solid",
+            RoutePreset::Comic2Layer => "Kartun 2-Layer",
+            RoutePreset::PhotoClean => "Foto / Gradasi",
+            RoutePreset::DirectTrace => "Trace Langsung",
+        }
+    }
+}
+
+/// Availability snapshot of the optional OCR + Font Matching model stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OcrStackPlan {
+    pub det: bool,
+    pub rec: bool,
+    pub font_dna: bool,
+    pub storia_font: bool,
+}
+
+impl OcrStackPlan {
+    pub fn ready_for_ocr(&self) -> bool {
+        self.det && self.rec
+    }
+
+    pub fn ready_for_font_match(&self) -> bool {
+        self.ready_for_ocr() && (self.font_dna || self.storia_font)
+    }
+}
+
 /// Actionable execution plan decided before running any AI model or tracer pass.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmartPlan {
     pub profile: ImageProfile,
-    /// Optional 2× sharpening / de-JPEG model (`None` when image is already sharp & large!).
+    /// High-level route selected by the Smart Router.
+    pub route_preset: RoutePreset,
+    /// Optional 2×/4× sharpening / de-JPEG model (`None` when image is already sharp & large!).
     pub upscale: Option<ModelKind>,
+    /// Optional B&W line art extractor (`LineArtContour` for monochrome line art / ink sketches).
+    pub lineart_model: Option<ModelKind>,
+    /// Exact 2-head separator selected (`Restore1x` preferred over `InkFlat`).
+    pub ink_separator: Option<ModelKind>,
     /// True when `Restore1x` / `InkFlat` should run.
     pub separate_ink_flat: bool,
     /// Optional 1× raster artifact refiner fallback when `InkFlat` is unavailable.
@@ -51,6 +103,10 @@ pub struct SmartPlan {
     /// True when selective `PathRefiner` should straighten solid geometric contours
     /// (skipped automatically on ultra-fine comic cross-hatching!).
     pub refine_paths: bool,
+    /// Availability of the optional OCR + FontDNA/Storia font matching stack.
+    pub ocr_stack: OcrStackPlan,
+    /// Ordered list of active ONNX models chosen by the router for this image.
+    pub selected_models: Vec<ModelKind>,
     /// True when tracer should preserve smooth `<linearGradient>` shading instead of cracking it.
     pub use_gradients: bool,
     /// True when `dehalo_structural` should clean edge overshoots/bleeds before tracing.
@@ -237,21 +293,51 @@ pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height:
 
     let max_dim = width.max(height);
     let has_restore1x = has(ModelKind::Restore1x);
-    let has_inkflat = has_restore1x || has(ModelKind::InkFlat);
+    let has_inkflat_only = has(ModelKind::InkFlat);
+    let has_inkflat = has_restore1x || has_inkflat_only;
+    let has_lineart_contour = has(ModelKind::LineArtContour);
     let has_pathref = has(ModelKind::PathRefiner);
     let has_vref = has(ModelKind::VectorRefine);
+    let ocr_stack = OcrStackPlan {
+        det: has(ModelKind::OcrDet),
+        rec: has(ModelKind::OcrRec),
+        font_dna: has(ModelKind::FontDna),
+        storia_font: has(ModelKind::StoriaFont),
+    };
 
-    // 1. Decide whether 2× sharpening / de-JPEG actually helps.
+    // 1. Decide whether 2×/4× sharpening / de-JPEG actually helps.
+    let ultra_low_res = max_dim <= 200;
     let needs_2x_for_ink = p.has_dark_ink && !p.is_pure_bw && max_dim <= 1100;
     let needs_sr = p.low_res || p.jpeg_blocky || p.soft_edges || needs_2x_for_ink;
 
-    let upscale = if needs_sr {
+    // For pure B&W line art, prefer LineArtContour when available (skipping redundant 2× unless tiny/blocky).
+    let lineart_model = if p.is_pure_bw && has_lineart_contour {
+        Some(ModelKind::LineArtContour)
+    } else {
+        None
+    };
+
+    let upscale = if needs_sr && (lineart_model.is_none() || p.low_res || p.jpeg_blocky) {
         let candidates: &[ModelKind] = if p.is_flat_art || p.is_pure_bw {
-            if p.jpeg_blocky && !p.low_res && has(ModelKind::RestoreLogo) {
+            if ultra_low_res {
+                &[
+                    ModelKind::Upscale4xExternal,
+                    ModelKind::SpanArt,
+                    ModelKind::SpanPhoto,
+                    ModelKind::RestoreLogo,
+                ]
+            } else if p.jpeg_blocky && !p.low_res && has(ModelKind::RestoreLogo) {
                 &[ModelKind::SpanArt, ModelKind::RestoreLogo, ModelKind::SpanPhoto]
             } else {
                 &[ModelKind::SpanArt, ModelKind::SpanPhoto, ModelKind::RestoreLogo]
             }
+        } else if ultra_low_res {
+            &[
+                ModelKind::Upscale4xExternal,
+                ModelKind::SpanPhoto,
+                ModelKind::SpanArt,
+                ModelKind::RestoreLogo,
+            ]
         } else {
             &[ModelKind::SpanPhoto, ModelKind::SpanArt, ModelKind::RestoreLogo]
         };
@@ -260,11 +346,16 @@ pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height:
         None
     };
 
-    // 2. Decide 2-layer Ink+Flat separation (for colored illustrations/comics/logos with dark ink).
-    let separate_ink_flat = has_inkflat && p.has_dark_ink && !p.is_pure_bw && (p.is_flat_art || p.ink_ratio >= 0.06);
+    // 2. Decide 2-layer Ink+Flat separation (explicitly naming Restore1x vs InkFlat).
+    let ink_separator = if has_inkflat && p.has_dark_ink && !p.is_pure_bw && (p.is_flat_art || p.ink_ratio >= 0.06) {
+        Some(if has_restore1x { ModelKind::Restore1x } else { ModelKind::InkFlat })
+    } else {
+        None
+    };
+    let separate_ink_flat = ink_separator.is_some();
 
     // 3. Fallback 1× raster refiner only when InkFlat is absent and image is damaged flat art.
-    let refine_raster = if !separate_ink_flat && has_vref && p.is_flat_art && (p.jpeg_blocky || p.soft_edges) {
+    let refine_raster = if !separate_ink_flat && !p.is_pure_bw && has_vref && p.is_flat_art && (p.jpeg_blocky || p.soft_edges) {
         Some(ModelKind::VectorRefine)
     } else {
         None
@@ -273,22 +364,57 @@ pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height:
     // 4. Selective PathRefiner (safe only for non-hatching geometric shapes; tracer guards contours).
     let refine_paths = has_pathref && p.is_flat_art && !p.is_pure_bw;
 
-    // 5. Gradient preservation prevents cracked color islands inside coins/shading.
+    // 5. High-level route preset classification.
+    let route_preset = if p.is_pure_bw {
+        RoutePreset::BwLineArt
+    } else if separate_ink_flat || (p.has_dark_ink && p.is_flat_art) {
+        RoutePreset::Comic2Layer
+    } else if p.is_flat_art {
+        if upscale.is_none() && refine_raster.is_none() && !refine_paths {
+            RoutePreset::DirectTrace
+        } else {
+            RoutePreset::FlatLogo
+        }
+    } else if upscale.is_some() || p.has_gradients {
+        RoutePreset::PhotoClean
+    } else {
+        RoutePreset::DirectTrace
+    };
+
+    // 6. Ordered active model list for transparent logging & routing.
+    let mut selected_models = Vec::new();
+    if let Some(k) = upscale {
+        selected_models.push(k);
+    }
+    if let Some(k) = lineart_model {
+        selected_models.push(k);
+    }
+    if let Some(k) = ink_separator {
+        selected_models.push(k);
+    }
+    if let Some(k) = refine_raster {
+        selected_models.push(k);
+    }
+    if refine_paths {
+        selected_models.push(ModelKind::PathRefiner);
+    }
+
+    // 7. Gradient preservation prevents cracked color islands inside coins/shading.
     let use_gradients = p.has_gradients && !p.is_pure_bw;
 
-    // 6. Ink threshold tuned for fine cross-hatching vs bold logos.
+    // 8. Ink threshold tuned for fine cross-hatching vs bold logos.
     let ink_threshold = if p.ink_ratio >= 0.08 && !p.is_pure_bw {
         42 // rescues continuous thin cross-hatching & small banner text
     } else {
         52 // cleaner strokes for bold logos & silhouettes
     };
 
-    // 7. Adaptive De-Halo Struktural (flat/inked art with edge halos/bleeds; skips B&W and real photos).
+    // 9. Adaptive De-Halo Struktural (flat/inked art with edge halos/bleeds; skips B&W and real photos).
     let use_dehalo_structural = !p.is_pure_bw
         && (p.is_flat_art || p.has_dark_ink)
         && (p.halo_edge_ratio >= 0.03 || p.jpeg_blocky || p.soft_edges || p.has_dark_ink);
 
-    // 8. Adaptive highlight-safe Vivid boost based on image type & existing saturation.
+    // 10. Adaptive highlight-safe Vivid boost based on image type & existing saturation.
     let saturation_factor = if p.is_pure_bw {
         1.00
     } else if !p.is_flat_art && !p.has_dark_ink {
@@ -304,7 +430,7 @@ pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height:
         1.20
     };
 
-    // 9. Algorithmic palette count, ColorMerge level (0=Ringan, 1=Sedang, 2=Maksimal), and smoothing.
+    // 11. Algorithmic palette count, ColorMerge level (0=Ringan, 1=Sedang, 2=Maksimal), and smoothing.
     let recommended_colors = if p.is_pure_bw {
         2
     } else if p.is_flat_art && !p.has_dark_ink {
@@ -329,13 +455,16 @@ pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height:
         30
     };
 
-    let mut notes = Vec::new();
+    let mut notes = vec![format!("[{}]", route_preset.label())];
     match upscale {
-        Some(k) => notes.push(format!("{} (perlu penajaman/2×)", k.label())),
-        None => notes.push("lewati penajaman 2× (resolusi sudah tajam/besar)".to_string()),
+        Some(k) => notes.push(format!("{} (perlu penajaman/{}×)", k.label(), k.scale())),
+        None => notes.push("lewati penajaman (resolusi sudah tajam/besar)".to_string()),
     }
-    if separate_ink_flat {
-        let model_tag = if has_restore1x { "Restore 1×" } else { "InkFlat" };
+    if let Some(lk) = lineart_model {
+        notes.push(format!("ekstrak garis B&W via {}", lk.label()));
+    }
+    if let Some(sk) = ink_separator {
+        let model_tag = if sk == ModelKind::Restore1x { "Restore 1×" } else { "InkFlat" };
         notes.push(format!("pisah/pulihkan via {model_tag}"));
     } else if refine_raster.is_some() {
         notes.push("rapikan bercak 1× via VectorRefine".to_string());
@@ -352,14 +481,24 @@ pub fn plan_smart_pipeline(enhancer: &Enhancer, rgba: &[u8], width: u32, height:
     if refine_paths {
         notes.push("rapikan sudut geometris selektif via PathRefiner".to_string());
     }
+    if ocr_stack.ready_for_font_match() {
+        notes.push("OCR+Font siap".to_string());
+    } else if ocr_stack.ready_for_ocr() {
+        notes.push("OCR siap".to_string());
+    }
     notes.push(format!("saran {} warna", recommended_colors));
 
     SmartPlan {
         profile: p,
+        route_preset,
         upscale,
+        lineart_model,
+        ink_separator,
         separate_ink_flat,
         refine_raster,
         refine_paths,
+        ocr_stack,
+        selected_models,
         use_gradients,
         use_dehalo_structural,
         saturation_factor,
@@ -717,6 +856,92 @@ mod tests {
         assert!(p_muted.saturation_factor >= 1.12, "got {}", p_muted.saturation_factor);
         assert!(p_muted.use_dehalo_structural);
         assert_eq!(p_muted.recommended_color_merge, 1);
+    }
+
+    #[test]
+    fn smart_router_selects_models_per_route_and_ocr_stack() {
+        let dir = std::env::temp_dir().join(format!("va_smart_router_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lineart")).unwrap();
+        for rel in [
+            "vectorclean_2x_v2_fp16.onnx",
+            "RealESRGAN_x4plus_anime_6B_fp16.onnx",
+            "inkflat_convnext_tiny_v1_fp16.onnx",
+            "restore_1x_convnext_base_2head_v1_fp16.onnx",
+            "pathrefiner_128_fp16.onnx",
+            "lineart/contour.onnx",
+            "ppocrv5_mobile_det.onnx",
+            "ppocrv5_latin_rec.onnx",
+            "glyphdna_int8.onnx",
+        ] {
+            std::fs::write(dir.join(rel), b"stub").unwrap();
+        }
+        let enh = Enhancer::new(dir.clone());
+
+        // 1. Pure B&W line art -> BwLineArt + LineArtContour + OCR stack ready.
+        let mut bw = vec![255u8; 640 * 640 * 4];
+        for y in 40..600 {
+            for x in 40..600 {
+                if x < 60 || y < 60 || x > 580 || y > 580 {
+                    let p = (y * 640 + x) * 4;
+                    bw[p..p + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let p_bw = plan_smart_pipeline(&enh, &bw, 640, 640);
+        assert_eq!(p_bw.route_preset, RoutePreset::BwLineArt);
+        assert_eq!(p_bw.lineart_model, Some(ModelKind::LineArtContour));
+        assert!(p_bw.selected_models.contains(&ModelKind::LineArtContour));
+        assert!(p_bw.ocr_stack.ready_for_font_match());
+
+        // 2. Ultra-low-res flat logo (128x128) -> FlatLogo + Upscale4xExternal + PathRefiner.
+        let mut logo = vec![255u8; 128 * 128 * 4];
+        for y in 20..108 {
+            for x in 20..108 {
+                let p = (y * 128 + x) * 4;
+                logo[p..p + 4].copy_from_slice(&[240, 80, 30, 255]);
+            }
+        }
+        let p_logo = plan_smart_pipeline(&enh, &logo, 128, 128);
+        assert_eq!(p_logo.route_preset, RoutePreset::FlatLogo);
+        assert_eq!(p_logo.upscale, Some(ModelKind::Upscale4xExternal));
+        assert!(p_logo.selected_models.contains(&ModelKind::PathRefiner));
+
+        // 3. Colored inked illustration -> Comic2Layer + Restore1x + PathRefiner.
+        let mut comic = vec![245u8; 256 * 256 * 4];
+        for y in 0..256 {
+            for x in 0..256 {
+                let p = (y * 256 + x) * 4;
+                let c = if x < 24 || y < 24 || x > 232 {
+                    [18, 18, 22, 255]
+                } else if x < 128 {
+                    [200, 120, 60, 255]
+                } else {
+                    [80, 140, 210, 255]
+                };
+                comic[p..p + 4].copy_from_slice(&c);
+            }
+        }
+        let p_comic = plan_smart_pipeline(&enh, &comic, 256, 256);
+        assert_eq!(p_comic.route_preset, RoutePreset::Comic2Layer);
+        assert_eq!(p_comic.ink_separator, Some(ModelKind::Restore1x));
+        assert!(p_comic.selected_models.contains(&ModelKind::Restore1x));
+        assert!(p_comic.reason.starts_with("[Kartun 2-Layer]"));
+
+        // 4. Empty models dir + crisp large flat logo -> DirectTrace (zero AI models).
+        let empty = Enhancer::new(dir.join("empty"));
+        let mut big = vec![255u8; 1400 * 1400 * 4];
+        for y in 200..1200 {
+            for x in 200..1200 {
+                let p = (y * 1400 + x) * 4;
+                big[p..p + 4].copy_from_slice(&[20, 120, 240, 255]);
+            }
+        }
+        let p_big = plan_smart_pipeline(&empty, &big, 1400, 1400);
+        assert_eq!(p_big.route_preset, RoutePreset::DirectTrace);
+        assert!(p_big.selected_models.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

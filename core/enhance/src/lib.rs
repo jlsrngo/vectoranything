@@ -45,8 +45,8 @@ pub use preprocess::{
     harden_ink_mask_sdf_rgba, oklab_quantize_solid_rgba, oklab_to_srgb, otsu_u8, srgb_to_oklab,
 };
 pub use smart::{
-    ImageProfile, SeparatedLayers, SmartPlan, boost_saturation_rgba, inspect_image_profile,
-    plan_smart_pipeline, recompose_ink_flat_rgba, separate_ink_flat_hybrid,
+    ImageProfile, OcrStackPlan, RoutePreset, SeparatedLayers, SmartPlan, boost_saturation_rgba,
+    inspect_image_profile, plan_smart_pipeline, recompose_ink_flat_rgba, separate_ink_flat_hybrid,
 };
 pub use storia_font::{
     StoriaFontHit, build_storia_grid_tensor, cached_google_font_path, classify_font_storia,

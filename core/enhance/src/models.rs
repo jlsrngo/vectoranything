@@ -258,6 +258,30 @@ impl ModelKind {
         )
     }
 
+    /// GitHub Release tag hosting verified permissive ONNX weights (`models_manifest.json`).
+    pub const RELEASE_TAG: &'static str = "models-v1";
+
+    /// Flat asset filename used in GitHub Release `models-v1` (if bundled in the release).
+    pub fn release_asset_name(self) -> Option<&'static str> {
+        match self {
+            ModelKind::SpanArt => Some("vectorclean_2x_v2_fp16.onnx"),
+            ModelKind::VectorRefine => Some("vectorrefine_1x_fp16.onnx"),
+            ModelKind::InkFlat => Some("inkflat_convnext_tiny_v1_fp16.onnx"),
+            ModelKind::Restore1x => Some("restore_1x_convnext_base_2head_v1_fp16.onnx"),
+            ModelKind::PathRefiner => Some("pathrefiner_128_fp16.onnx"),
+            ModelKind::LineArtContour => Some("lineart_contour.onnx"),
+            ModelKind::LineArtSketch => Some("lineart_opensketch.onnx"),
+            ModelKind::OcrDet => Some("ppocrv5_mobile_det.onnx"),
+            ModelKind::OcrRec => Some("ppocrv5_latin_rec.onnx"),
+            ModelKind::FontDna => Some("glyphdna_int8.onnx"),
+            ModelKind::StoriaFont => Some("storia_font_classify.onnx"),
+            ModelKind::Upscale4xExternal
+            | ModelKind::SpanPhoto
+            | ModelKind::RestoreLogo
+            | ModelKind::RemoveBg => None,
+        }
+    }
+
     /// Resolves the first existing model file in `dir`, or returns the primary expected path.
     pub fn resolve_in(self, dir: &Path) -> PathBuf {
         for name in self.candidate_filenames() {
