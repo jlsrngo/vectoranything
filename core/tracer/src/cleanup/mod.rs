@@ -3,6 +3,7 @@
 
 mod color_math;
 mod dehalo;
+mod despike;
 mod gray_halo;
 mod hatch_restore;
 mod ink_gaps;
@@ -16,6 +17,7 @@ mod stray_islands;
 mod svg_post;
 
 pub(crate) use dehalo::{dehalo_against_original, dehalo_structural};
+pub(crate) use despike::despike_labels_topology_safe;
 pub use gray_halo::{
     clean_ink_white_gray_halos_rgba, is_gray_halo_color, should_drop_gray_halo_path,
 };

@@ -50,7 +50,14 @@ pub(crate) fn merge_dirty_ink_and_twin_swatches(q: &mut Quantized) -> usize {
                 continue;
             }
             let c = q.palette[i];
-            if luma(c) <= 64.0 && chroma(c) <= 18 && counts[i] < counts[ink_idx] {
+            let lum = luma(c);
+            let chr = chroma(c);
+            // Very dark neutral charcoal (e.g. #262524 next to #020203) is always duplicate ink
+            // regardless of pixel count. Lighter dark grays (48..=64) still require smaller share
+            // so intentional medium-dark gray fills stay intact.
+            let is_dup_ink = lum <= 48.0 && chr <= 18;
+            let is_minor_dark_aa = lum <= 64.0 && chr <= 18 && counts[i] < counts[ink_idx];
+            if is_dup_ink || is_minor_dark_aa {
                 remap[i] = ink_idx;
                 counts[ink_idx] += counts[i];
                 counts[i] = 0;
@@ -343,5 +350,25 @@ mod tests {
         assert_eq!(merged, 1, "only #700411 fringe should merge");
         assert!(!q.labels.contains(&2), "#700411 blend fringe must be absorbed");
         assert!(q.labels.contains(&3), "distinct bright blue accent must be preserved");
+    }
+
+    #[test]
+    fn merges_dominant_near_black_charcoal_but_keeps_medium_dark_gray() {
+        let mut labels = Vec::new();
+        labels.extend(std::iter::repeat_n(0u16, 40));  // #020203 (luma ~2)
+        labels.extend(std::iter::repeat_n(1u16, 120)); // #262524 (luma ~37, LARGER than #020203!)
+        labels.extend(std::iter::repeat_n(2u16, 200)); // #3d3d3d (luma ~61, large intentional dark gray)
+        labels.extend(std::iter::repeat_n(3u16, 60));  // #f5f5f5 (white)
+        let palette = vec![
+            [2, 2, 3],
+            [38, 37, 36],
+            [61, 61, 61],
+            [245, 245, 245],
+        ];
+        let mut q = Quantized { labels, palette };
+        let merged = merge_dirty_ink_and_twin_swatches(&mut q);
+        assert_eq!(merged, 1, "only #262524 charcoal should merge into #020203");
+        assert!(!q.labels.contains(&1), "#262524 must merge into #020203");
+        assert!(q.labels.contains(&2), "larger #3d3d3d dark gray must remain separate");
     }
 }
