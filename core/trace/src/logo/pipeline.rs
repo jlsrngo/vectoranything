@@ -628,18 +628,45 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
     // Painter's order: biggest shapes first, so smaller ones sit on top of what they belong to.
     shapes.sort_by(|a, b| b.area.total_cmp(&a.area).then(a.class.cmp(&b.class)));
     let mut out = TraceResult { worked_at: (factor > 1).then_some((w as u32, h as u32)), ..TraceResult::default() };
-    for s in shapes {
+    for mut s in shapes {
         let color = palette.get(s.class).copied().unwrap_or([255, 255, 255]);
         if !out.palette.contains(&color) {
             out.palette.push(color);
         }
+        let mut shape = None;
+        if params.shapes {
+            if s.subs.len() > 1 {
+                // Keep outer & holes aligned: replace any hole that is an exact shape while preserving winding.
+                for hole in s.subs.iter_mut().skip(1) {
+                    if let Some(exact) = crate::shapes::recognise_with_rapikan(hole, aliased, params.rapikan)
+                        .and_then(|sh| sh.path().subpaths.into_iter().next())
+                    {
+                        let turn = |sp: &geom::SubPath| {
+                            use geom::ParamCurve;
+                            let pts: Vec<_> =
+                                (0..sp.segment_count()).flat_map(|i| (0..6).map(move |k| sp.segment(i).eval(f64::from(k) / 6.0).to_vec2())).collect();
+                            pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| a.cross(*b)).sum::<f64>()
+                        };
+                        let mut exact = exact;
+                        if (turn(&exact) < 0.0) != (turn(hole) < 0.0) {
+                            exact.reverse();
+                        }
+                        *hole = exact;
+                    }
+                }
+            }
+            if let [only] = s.subs.as_slice() {
+                shape = crate::shapes::recognise_with_rapikan(only, aliased, params.rapikan);
+            }
+        }
+        let path = shape.map_or_else(|| PathData::new(s.subs), |sh| sh.path());
         out.paths.push(TracedPath {
-            path: PathData::new(s.subs),
+            path,
             color,
             pixels: (s.area * (factor * factor) as f64) as usize,
             stroke: None,
             widths: vec![],
-            shape: None,
+            shape,
             gradient: None,
             square_caps: false,
         });

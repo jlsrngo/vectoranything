@@ -329,7 +329,7 @@ impl Layers<'_> {
         }
         let first = one_way.anchors.iter().enumerate().min_by(|a, b| a.1.p.x.total_cmp(&b.1.p.x).then(a.1.p.y.total_cmp(&b.1.p.y)))?.0;
         one_way.anchors.rotate_left(first);
-        let shape = shapes::recognise(&one_way, hard)?;
+        let shape = shapes::recognise_with_rapikan(&one_way, hard, self.params.rapikan)?;
         let (wf, hf) = (self.w as f64, self.h as f64);
         let inside = shape
             .path()
@@ -654,7 +654,7 @@ impl Layers<'_> {
                 let exact = if !params.shapes || area_stroke.is_some() || !self.one_colour_within(hole) {
                     None
                 } else if overlapping {
-                    shapes::recognise(&sp, hard.get())
+                    shapes::recognise_with_rapikan(&sp, hard.get(), params.rapikan)
                 } else {
                     // (As hard as this outline is, as the region that fills it reads it.)
                     self.shared_shape(hole, &sp, own_hard)
@@ -677,7 +677,7 @@ impl Layers<'_> {
             }
             // Shapes: a filled outline without holes that is a shape becomes that shape.
             let shape = match subs.as_slice() {
-                [only] if params.shapes && area_stroke.is_none() && overlapping => shapes::recognise(only, hard.get()),
+                [only] if params.shapes && area_stroke.is_none() && overlapping => shapes::recognise_with_rapikan(only, hard.get(), params.rapikan),
                 // Abutting: only an island in one other region, whose hole it is (see `shared_shape`).
                 [only] if params.shapes && area_stroke.is_none() && comp.holes.is_empty() => self.shared_shape(&comp.outer, only, hard.get()),
                 _ => None,
