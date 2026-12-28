@@ -603,7 +603,7 @@ impl VectorAnythingApp {
                                             .line_height(px(14.5))
                                             .text_color(theme::muted())
                                             .child(match self.ai_mode {
-                                                AiEnhanceMode::Auto => "Smart Engine: upscale 2× selektif → Restore 1× / InkFlat 2-layer → Smart De-Halo (orig vs AI) → Trace + gradasi otomatis.".to_string(),
+                                                AiEnhanceMode::Auto => "Smart Router: pilih otomatis Line Art B&W (contour.onnx), Logo (SpanArt/4×), Kartun 2-Layer (Restore 1×/InkFlat + PathRefiner), Foto (SpanPhoto + Gradasi), atau Trace Langsung.".to_string(),
                                                 AiEnhanceMode::Off => "Lewati AI untuk gambar yang sudah tajam.".to_string(),
                                                 AiEnhanceMode::SpanArt => "SPAN 2× (2x_ModernSpanimationV1, ~2–4 MB): tajamkan tepi logo & ilustrasi flat tanpa halo.".to_string(),
                                                 AiEnhanceMode::SpanPhoto => "SPAN 2× (2x_NomosUni_span_multijpg, ~2–4 MB): bersihkan artefak JPEG & noise umum.".to_string(),

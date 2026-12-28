@@ -103,8 +103,9 @@ pub(super) fn apply_ai_enhance(
             let plan = enhancer.plan_smart(&rgba, w, h);
             use_gradients = Some(plan.use_gradients);
             ink_threshold = plan.ink_threshold;
+            active_parts.push(format!("[{}]", plan.route_preset.label()));
 
-            let has_restore1x = enhancer.model_path(ModelKind::Restore1x).is_file();
+            let has_restore1x = plan.ink_separator == Some(ModelKind::Restore1x);
             if let Some(k) = plan.upscale {
                 let model_path = enhancer.model_path(k);
                 let max_side = max_input_side_for_path(&model_path, k.scale());
@@ -116,8 +117,8 @@ pub(super) fn apply_ai_enhance(
                 rgba = res.rgba;
                 w = res.width;
                 h = res.height;
-                // Skip aggressive pre-Restore De-Halo when Restore 1x is active (benchmark showed sharper edges & higher SSIM).
-                if !has_restore1x {
+                // Skip aggressive pre-Restore De-Halo when Restore 1x or LineArtContour is active.
+                if !has_restore1x && plan.lineart_model.is_none() {
                     let fixed = crate::tracer_client::dehalo_before_trace(
                         &mut rgba,
                         w,
@@ -130,11 +131,20 @@ pub(super) fn apply_ai_enhance(
                 }
                 ran_pixel_ai = false;
             }
-            if plan.separate_ink_flat {
+            if let Some(lk) = plan.lineart_model {
+                let res = enhancer
+                    .extract_lineart(&rgba, w, h, lk)
+                    .map_err(|e| e.to_string())?;
+                active_parts.push(format!("LineArt: {} ({})", res.model_name, res.backend));
+                rgba = res.rgba;
+                w = res.width;
+                h = res.height;
+                ink_rgba = None;
+            } else if let Some(sep_kind) = plan.ink_separator {
                 let sep = enhancer
                     .separate_ink_flat(&rgba, w, h, plan.clone())
                     .map_err(|e| e.to_string())?;
-                if has_restore1x {
+                if sep_kind == ModelKind::Restore1x {
                     // Winning benchmark path (B): recompose crisp raster, apply adaptive De-Halo Struktural
                     // (saves ~13% SVG bytes / -9% shapes in ~266ms), then adaptive highlight-safe Vivid boost.
                     let mut recomp =
