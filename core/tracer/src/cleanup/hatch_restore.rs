@@ -364,7 +364,6 @@ pub fn restore_comic_hatching_rgba(rgba: &mut [u8], w: u32, h: u32) -> HatchRest
 
     // 3. Coherency + directional Hessian ridge NMS.
     let mut ridge_mask = vec![false; n];
-    let mut hatch_zone = vec![false; n];
     for y in 1..(hi - 1) {
         for x in 1..(wi - 1) {
             let idx = y * wi + x;
@@ -376,11 +375,7 @@ pub fn restore_comic_hatching_rgba(rgba: &mut [u8], w: u32, h: u32) -> HatchRest
             let lam1 = 0.5 * (tr + df);
             let lam2 = 0.5 * (tr - df);
             let coh = (lam1 - lam2) / (lam1 + lam2 + 1e-4);
-            if coh <= 0.38 || blackhat[idx] <= 14.0 {
-                continue;
-            }
-            hatch_zone[idx] = true;
-            if blackhat[idx] <= 18.0 {
+            if coh <= 0.36 || blackhat[idx] <= 16.0 {
                 continue;
             }
             let ang = 0.5 * (2.0 * jxy[idx]).atan2(jxx[idx] - jyy[idx]);
@@ -438,7 +433,7 @@ pub fn restore_comic_hatching_rgba(rgba: &mut [u8], w: u32, h: u32) -> HatchRest
             t_min = t_min.min(t);
             t_max = t_max.max(t);
         }
-        if t_max - t_min < 3.0 {
+        if t_max - t_min < 4.2 {
             continue;
         }
         let mean_bh = bh_sum / m;
@@ -465,17 +460,18 @@ pub fn restore_comic_hatching_rgba(rgba: &mut [u8], w: u32, h: u32) -> HatchRest
         };
     }
 
-    // 5. Restore muddy neutral background beneath verified hatching clusters cleanly to flat base.
+    // 5. Restore muddy neutral background strictly beneath verified hatching clusters
+    //    (NEVER from raw unfiltered hatch_zone, which would clip eyes & thin outlines!).
     let mut verified_px = vec![false; n];
     for &(_, ci) in &verified {
         for &(x, y) in &comps[ci] {
             verified_px[y * wi + x] = true;
         }
     }
-    let clean_pad = dilate_bool(&verified_px, wi, hi, 4);
+    let clean_pad = dilate_bool(&verified_px, wi, hi, 3);
     let mut restored_bg_pixels = 0usize;
     for i in 0..n {
-        if (clean_pad[i] || hatch_zone[i]) && is_neutral[i] && bg_luma[i] > 165.0 && !strong_color_pad[i] && !thick_ink[i] {
+        if clean_pad[i] && is_neutral[i] && bg_luma[i] > 165.0 && !strong_color_pad[i] && !thick_ink[i] {
             let brgb = bg_rgb[i];
             let bl = luma_of(brgb[0], brgb[1], brgb[2]);
             let bch = brgb[0].max(brgb[1]).max(brgb[2]) - brgb[0].min(brgb[1]).min(brgb[2]);
