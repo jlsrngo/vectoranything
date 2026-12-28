@@ -133,6 +133,7 @@ impl Preset {
                 colors: 8,
                 detail: 78,
                 smoothing: 36,
+                rapikan: 50,
                 threshold: 55,
                 remove_bg: true,
                 tol: 38,
@@ -145,6 +146,7 @@ impl Preset {
                 colors: 14,
                 detail: 72,
                 smoothing: 48,
+                rapikan: 25,
                 threshold: 55,
                 remove_bg: false,
                 tol: 34,
@@ -157,6 +159,7 @@ impl Preset {
                 colors: 28,
                 detail: 76,
                 smoothing: 44,
+                rapikan: 0,
                 threshold: 55,
                 remove_bg: false,
                 tol: 34,
@@ -169,6 +172,7 @@ impl Preset {
                 colors: 2,
                 detail: 84,
                 smoothing: 22,
+                rapikan: 25,
                 threshold: 55,
                 remove_bg: true,
                 tol: 40,
@@ -181,6 +185,7 @@ impl Preset {
                 colors: 10,
                 detail: 74,
                 smoothing: 58,
+                rapikan: 50,
                 threshold: 55,
                 remove_bg: true,
                 tol: 38,
@@ -193,6 +198,7 @@ impl Preset {
                 colors: 6,
                 detail: 70,
                 smoothing: 52,
+                rapikan: 50,
                 threshold: 55,
                 remove_bg: true,
                 tol: 40,
@@ -339,6 +345,8 @@ pub struct TraceSettings {
     pub colors: u32,
     pub detail: u32,
     pub smoothing: u32,
+    /// Contour cleanup and whole-shape recognition strength (`0..=100`).
+    pub rapikan: u32,
     pub threshold: u32,
     pub remove_bg: bool,
     pub tol: u32,
@@ -361,6 +369,7 @@ impl TraceSettings {
         self.colors = self.colors.clamp(2, 64);
         self.detail = self.detail.clamp(10, 100);
         self.smoothing = self.smoothing.clamp(0, 100);
+        self.rapikan = self.rapikan.clamp(0, 100);
         self.threshold = self.threshold.clamp(15, 85);
         self.tol = self.tol.clamp(0, 100);
         self
@@ -510,6 +519,7 @@ pub fn to_trace_params_with_options(
         strokes: use_strokes,
         stroke_width: if use_strokes { 14.0 } else { 10.0 },
         variable_width: false,
+        rapikan: s.rapikan as f64,
         ..TraceParams::default()
     }
 }
@@ -874,8 +884,13 @@ fn clean_for_trace(
     trace::denoise(&mut q.labels, w, h, params.noise as usize);
     let a2 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
     trace::denoise(&mut q.labels, w, h, params.noise as usize);
+    let tiny_merged = if color_merge != ColorMerge::Ringan {
+        cleanup::merge_tiny_fringe_swatches(&mut q, &raster.rgba, w, h)
+    } else {
+        0
+    };
 
-    if merged > 0 {
+    if merged + tiny_merged > 0 {
         let swatches = cleanup::surviving_swatches(&q);
         if swatches.len() >= 2 {
             params.palette = Palette::DocumentLibrary;
@@ -885,7 +900,7 @@ fn clean_for_trace(
     }
 
     let flat_interiors = !params.gradients;
-    if !flat_interiors && merged + reg_merged + a1 + a2 == 0 {
+    if !flat_interiors && merged + tiny_merged + reg_merged + a1 + a2 == 0 {
         return None;
     }
     let cleaned_rgba =
@@ -1250,5 +1265,41 @@ mod tests {
         assert!(out.svg.contains(r#"<g id="Warna">"#));
         assert!(out.svg.contains(r#"<g id="Tinta">"#));
         assert!(out.shapes >= 2 && out.bytes == out.svg.len());
+    }
+
+    #[test]
+    fn wobbly_circle_with_logo_preset_emits_circle_element() {
+        let (w, h) = (320u32, 320u32);
+        let (cx, cy, r, wobble) = (160.0f64, 160.0f64, 118.0f64, 1.3f64);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f64 + 0.5 - cx;
+                let dy = y as f64 + 0.5 - cy;
+                let ang = dy.atan2(dx);
+                let eff_r = r + wobble * (9.0 * ang).sin();
+                let cov = (eff_r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                let lerp = |a: f64, b: f64| (a * (1.0 - cov) + b * cov).round() as u8;
+                rgba.extend_from_slice(&[
+                    lerp(255.0, 250.0),
+                    lerp(255.0, 212.0),
+                    lerp(255.0, 48.0),
+                    255,
+                ]);
+            }
+        }
+
+        let logo = Preset::Logo.settings();
+        assert_eq!(logo.rapikan, 50);
+        assert_eq!(Preset::Stiker.settings().rapikan, 50);
+        assert_eq!(Preset::Photo.settings().rapikan, 0);
+        assert_eq!(to_trace_params(logo, true).rapikan, 50.0);
+
+        let out = trace_rgba(&rgba, w, h, logo).expect("logo trace");
+        assert!(
+            out.svg.contains("<circle"),
+            "expected <circle> for wobbly circle with Preset::Logo (rapikan=50), got: {}",
+            &out.svg[..out.svg.len().min(400)]
+        );
     }
 }

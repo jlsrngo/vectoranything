@@ -146,6 +146,7 @@ pub(super) enum SliderField {
     Threshold,
     Detail,
     Smoothing,
+    Rapikan,
     Tol,
 }
 
