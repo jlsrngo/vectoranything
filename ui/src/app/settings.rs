@@ -225,4 +225,34 @@ impl VectorAnythingApp {
         cx.notify();
     }
 
+    pub(super) fn set_engine(&mut self, engine: VectorEngine, cx: &mut Context<Self>) {
+        if self.engine == engine {
+            return;
+        }
+        self.engine = engine;
+        if engine == VectorEngine::AiClipen {
+            self.canvas_tool = CanvasTool::None;
+            self.refresh_clipen_status(false, cx);
+        }
+        if self.source.is_some() {
+            self.schedule_trace(0, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_clipen_isolate(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.clipen.isolate_foreground = checked;
+        if self.engine == VectorEngine::AiClipen && self.source.is_some() {
+            self.schedule_trace(0, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_clipen_gbnf(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.clipen.enforce_gbnf = checked;
+        if self.engine == VectorEngine::AiClipen && self.source.is_some() {
+            self.schedule_trace(0, cx);
+        }
+        cx.notify();
+    }
 }

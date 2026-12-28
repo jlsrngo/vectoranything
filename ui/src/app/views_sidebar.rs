@@ -157,11 +157,26 @@ impl VectorAnythingApp {
                     )
                     // Separator
                     .child(div().h(px(1.)).bg(theme::line()))
-                    // Presets section
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
+                    // Engine v1 / v2 switcher
+                    .child(self.render_engine_switch(cx))
+                    // Separator
+                    .child(div().h(px(1.)).bg(theme::line()))
+                    // Engine v2 standalone panel (when AI Clipen is active)
+                    .when(self.engine == VectorEngine::AiClipen, |d| {
+                        d.child(self.render_clipen_sidebar_panel(cx))
+                    })
+                    // Legacy Engine v1 controls (isolated cleanly for future removal)
+                    .when(self.engine == VectorEngine::ClassicTrace, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(18.))
+                                // Presets section
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
                             .gap(px(10.))
                             .child(section_head(
                                 "GAYA CEPAT",
@@ -841,7 +856,9 @@ impl VectorAnythingApp {
                                             }),
                                     ),
                             ),
-                    )
+                    ),
+                        )
+                    })
                     // Privacy note
                     .child(
                         div()
