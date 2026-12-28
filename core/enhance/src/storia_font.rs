@@ -283,18 +283,22 @@ pub fn classify_font_storia(
         return Ok(Vec::new());
     };
     let s = STORIA_INPUT_SIZE;
-    let logits = crate::with_session(&model_path, &enhancer.models_dir, |entry| {
-        let t_in = Tensor::from_array(([1usize, 3, s, s], tensor))
-            .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-        let outs = entry
-            .session
-            .run(ort::inputs!["input" => t_in])
-            .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-        let (_, raw) = outs["output"]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-        Ok(raw.to_vec())
-    })?;
+    let logits = {
+        let res = crate::with_session(&model_path, &enhancer.models_dir, |entry| {
+            let t_in = Tensor::from_array(([1usize, 3, s, s], tensor))
+                .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+            let outs = entry
+                .session
+                .run(ort::inputs!["input" => t_in])
+                .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+            let (_, raw) = outs["output"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+            Ok(raw.to_vec())
+        });
+        crate::release_session(&model_path);
+        res?
+    };
 
     let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let exps: Vec<f32> = logits.iter().map(|&v| (v - mx).exp()).collect();

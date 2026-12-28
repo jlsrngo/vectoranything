@@ -182,6 +182,158 @@ pub fn crop_rgba_bbox(rgba: &[u8], src_w: u32, src_h: u32, bbox: TextBbox) -> Ve
     out
 }
 
+/// Reason why an OCR line should be traced as raw SVG path instead of replaced by `<text>`/font.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OcrGateRejection {
+    LowDetectionScore(f32),
+    LowRecognitionConfidence(f32),
+    TooShort,
+    HighRotationOrSkew(f32),
+    ConnectedScriptOrMergedGlyphs,
+    MultiRingOutlineOr3dEffect,
+}
+
+/// Strict confidence & geometry gate applied before replacing raster text with `<text>` or font curves.
+///
+/// Rejects low-confidence detections, rotated/skewed decals, connected/cursive script,
+/// and double-outline / 3D extruded lettering so those regions fall back cleanly to
+/// `upscale -> hard-edge -> SVG path`.
+pub fn check_ocr_replacement_gate(
+    line: &OcrLine,
+    crop_rgba: &[u8],
+    cw: u32,
+    ch: u32,
+) -> Result<(), OcrGateRejection> {
+    if line.det_score < 0.72 {
+        return Err(OcrGateRejection::LowDetectionScore(line.det_score));
+    }
+    if line.rec_confidence < 0.85 {
+        return Err(OcrGateRejection::LowRecognitionConfidence(line.rec_confidence));
+    }
+    let char_count = line.text.chars().filter(|c| !c.is_whitespace()).count();
+    if char_count < 2 {
+        return Err(OcrGateRejection::TooShort);
+    }
+    let (w, h) = (cw as usize, ch as usize);
+    if w < 10 || h < 8 || crop_rgba.len() != w * h * 4 {
+        return Ok(());
+    }
+
+    // Estimate dominant border background RGB from top & bottom edges.
+    let mut br = 0u64;
+    let mut bg = 0u64;
+    let mut bb = 0u64;
+    let mut bn = 0u64;
+    for y in [0usize, h - 1] {
+        for x in 0..w {
+            let p = (y * w + x) * 4;
+            br += crop_rgba[p] as u64;
+            bg += crop_rgba[p + 1] as u64;
+            bb += crop_rgba[p + 2] as u64;
+            bn += 1;
+        }
+    }
+    let (br, bg, bb) = ((br / bn) as f32, (bg / bn) as f32, (bb / bn) as f32);
+
+    let mut fg = vec![false; w * h];
+    let mut color_buckets = [0u32; 512]; // coarse 3-bit per channel
+    let mut fg_cnt = 0usize;
+    let (mut sx, mut sy) = (0.0f64, 0.0f64);
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) * 4;
+            let dr = crop_rgba[p] as f32 - br;
+            let dg = crop_rgba[p + 1] as f32 - bg;
+            let db = crop_rgba[p + 2] as f32 - bb;
+            let dist = (dr * dr + dg * dg + db * db).sqrt();
+            if dist >= 48.0 {
+                fg[y * w + x] = true;
+                fg_cnt += 1;
+                sx += x as f64;
+                sy += y as f64;
+                let key = (((crop_rgba[p] >> 5) as usize) << 6)
+                    | (((crop_rgba[p + 1] >> 5) as usize) << 3)
+                    | ((crop_rgba[p + 2] >> 5) as usize);
+                color_buckets[key] = color_buckets[key].saturating_add(1);
+            }
+        }
+    }
+    if fg_cnt < 12 {
+        return Ok(());
+    }
+
+    // 1) Principal-axis skew/rotation check via covariance (only when box isn't overly narrow).
+    let mx = sx / fg_cnt as f64;
+    let my = sy / fg_cnt as f64;
+    let (mut cxx, mut cyy, mut cxy) = (0.0f64, 0.0f64, 0.0f64);
+    for y in 0..h {
+        for x in 0..w {
+            if fg[y * w + x] {
+                let dx = x as f64 - mx;
+                let dy = y as f64 - my;
+                cxx += dx * dx;
+                cyy += dy * dy;
+                cxy += dx * dy;
+            }
+        }
+    }
+    let aspect = w as f32 / h.max(1) as f32;
+    if aspect >= 1.6 && (cxx - cyy).abs() > 1e-3 {
+        let angle_deg = 0.5 * (2.0 * cxy).atan2(cxx - cyy).to_degrees().abs() as f32;
+        let tilt = angle_deg.min((90.0 - angle_deg).abs());
+        if tilt > 8.5 {
+            return Err(OcrGateRejection::HighRotationOrSkew(tilt));
+        }
+    }
+
+    // 2) Connected-component check: cursive script or merged 3D/thick-outlined words collapse
+    // many characters into 1–2 giant blobs.
+    let mut visited = vec![false; w * h];
+    let mut stack = Vec::new();
+    let mut components = 0usize;
+    for y0 in 0..h {
+        for x0 in 0..w {
+            let si = y0 * w + x0;
+            if !fg[si] || visited[si] {
+                continue;
+            }
+            visited[si] = true;
+            stack.push((x0, y0));
+            let mut area = 0usize;
+            while let Some((x, y)) = stack.pop() {
+                area += 1;
+                for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    if nx >= 0 && ny >= 0 && nx < w as isize && ny < h as isize {
+                        let ni = ny as usize * w + nx as usize;
+                        if fg[ni] && !visited[ni] {
+                            visited[ni] = true;
+                            stack.push((nx as usize, ny as usize));
+                        }
+                    }
+                }
+            }
+            if area >= 6 {
+                components += 1;
+            }
+        }
+    }
+    if char_count >= 4 && components * 2 < char_count {
+        return Err(OcrGateRejection::ConnectedScriptOrMergedGlyphs);
+    }
+
+    // 3) Multi-ring outline / 3D extrusion check: solid single-color text rarely holds
+    // >= 4 strongly populated distinct foreground color buckets inside one tight crop.
+    let min_bucket = (fg_cnt / 12).max(4) as u32;
+    let strong_buckets = color_buckets.iter().filter(|&&c| c >= min_bucket).count();
+    if strong_buckets >= 4 {
+        return Err(OcrGateRejection::MultiRingOutlineOr3dEffect);
+    }
+
+    Ok(())
+}
+
 /// Runs PP-OCRv5 Mobile detection + Latin recognition on an RGBA8 buffer.
 pub fn detect_and_read_text(
     enhancer: &Enhancer,
@@ -247,21 +399,26 @@ pub fn detect_and_read_text(
             }
         }
 
-        let boxes = crate::with_session(&det_path, &enhancer.models_dir, |entry| {
-            let inp = Tensor::from_array(([1usize, 3, nh, nw], det_in))
-                .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-            let outs = entry
-                .session
-                .run(ort::inputs!["x" => inp])
-                .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-            let (shape, prob) = outs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-            let ph = shape.get(2).copied().unwrap_or(nh as i64) as usize;
-            let pw = shape.get(3).copied().unwrap_or(nw as i64) as usize;
-            Ok((extract_text_boxes(prob, pw, ph, width, height, 0.30, 0.55),))
-        })?
-        .0;
+        let boxes = {
+            let res = crate::with_session(&det_path, &enhancer.models_dir, |entry| {
+                let inp = Tensor::from_array(([1usize, 3, nh, nw], det_in))
+                    .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+                let outs = entry
+                    .session
+                    .run(ort::inputs!["x" => inp])
+                    .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+                let (shape, prob) = outs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+                let ph = shape.get(2).copied().unwrap_or(nh as i64) as usize;
+                let pw = shape.get(3).copied().unwrap_or(nw as i64) as usize;
+                Ok((extract_text_boxes(prob, pw, ph, width, height, 0.30, 0.55),))
+            });
+            if std::fs::metadata(&det_path).map(|m| m.len()).unwrap_or(0) >= 40 * 1024 * 1024 {
+                crate::release_session(&det_path);
+            }
+            res?.0
+        };
 
         if boxes.is_empty() {
             return Ok(Vec::new());
