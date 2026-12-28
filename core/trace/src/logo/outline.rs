@@ -93,6 +93,36 @@ fn snap_line(run: &[Point], st: &Style, stats: &mut Stats, segs: &mut Vec<Cubic>
             segs.push(line_cubic(*a, *b));
             return true;
         }
+        // Orthogonal least-squares (PCA) fallback catches straight diagonals whose
+        // endpoints were slightly pulled by a corner or anti-aliasing step.
+        if run.len() >= 8 && len >= 6.0 {
+            let inv_n = 1.0 / run.len() as f64;
+            let (mut mx, mut my) = (0.0, 0.0);
+            for p in run {
+                mx += p.x;
+                my += p.y;
+            }
+            mx *= inv_n;
+            my *= inv_n;
+            let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+            for p in run {
+                let dx = p.x - mx;
+                let dy = p.y - my;
+                sxx += dx * dx;
+                syy += dy * dy;
+                sxy += dx * dy;
+            }
+            let theta = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+            let ln = kurbo::Vec2::new(-theta.sin(), theta.cos());
+            let ols_tol = st.line_tol * 1.15;
+            let end_ok = (*a - Point::new(mx, my)).dot(ln).abs() <= ols_tol
+                && (*b - Point::new(mx, my)).dot(ln).abs() <= ols_tol;
+            if end_ok && run.iter().all(|q| (*q - Point::new(mx, my)).dot(ln).abs() <= ols_tol) {
+                stats.lines += 1;
+                segs.push(line_cubic(*a, *b));
+                return true;
+            }
+        }
     }
     false
 }
