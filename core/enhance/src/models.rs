@@ -12,8 +12,13 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelKind {
     /// Vector-clean 2× sharpening for flat art, logos & illustrations
-    /// (`2x_ModernSpanimationV1_fp16.onnx` / `vectorclean_2x_v2_fp16.onnx`, ~0.8–4 MB).
+    /// (`vectorclean_2x_v2_fp16.onnx` / `vectorclean_2x_fp16.onnx` fallback, ~0.8–4 MB).
     SpanArt,
+    /// Optional external permissive 4× anime/illustration upscaler
+    /// (e.g. BSD-3-Clause `RealESRGAN_x4plus_anime_6B` ONNX conversion, tiled 128–256 px).
+    /// Non-commercial models such as `4x_IllustrationJaNai_V1_ESRGAN` (CC-BY-NC-SA-4.0)
+    /// must NOT be bundled or referenced here for release builds.
+    Upscale4xExternal,
     /// Universal 2× de-JPEG & denoise for photos and compressed images
     /// (`2x_NomosUni_span_multijpg_fp16.onnx` / `2x_NomosUni_span_multijpg.onnx`, ~1.5–4 MB).
     SpanPhoto,
@@ -30,6 +35,12 @@ pub enum ModelKind {
     VectorRefine,
     /// Contour node & sharp-corner Transformer refiner (`pathrefiner_128_fp16.onnx`, ~15 MB FP16).
     PathRefiner,
+    /// Clean B&W contour/ink line art extractor (`lineart/contour.onnx`, 8.3 MB, MIT).
+    /// Used both for the B&W Line Art preset and as an optional edge-guide mask.
+    LineArtContour,
+    /// Pencil-sketch style line art extractor (`lineart/opensketch.onnx`, 8.3 MB, MIT).
+    /// Note: `lineart/anime.onnx` produces pale lines and is intentionally kept out of defaults.
+    LineArtSketch,
     /// PP-OCRv5 Mobile text detector (`ppocrv5_mobile_det.onnx`, 4.7 MB, Apache-2.0).
     OcrDet,
     /// PP-OCRv5 Latin CTC text recognizer (`ppocrv5_latin_rec.onnx`, 7.5 MB, Apache-2.0).
@@ -45,12 +56,15 @@ pub enum ModelKind {
 impl ModelKind {
     pub const ALL: &'static [ModelKind] = &[
         ModelKind::SpanArt,
+        ModelKind::Upscale4xExternal,
         ModelKind::SpanPhoto,
         ModelKind::RestoreLogo,
         ModelKind::InkFlat,
         ModelKind::Restore1x,
         ModelKind::VectorRefine,
         ModelKind::PathRefiner,
+        ModelKind::LineArtContour,
+        ModelKind::LineArtSketch,
         ModelKind::OcrDet,
         ModelKind::OcrRec,
         ModelKind::FontDna,
@@ -69,15 +83,21 @@ impl ModelKind {
         match self {
             ModelKind::SpanArt => &[
                 "vectorclean_2x_v2_fp16.onnx",
+                "vectorclean_2x_v2_fp32.onnx",
                 "2x_ModernSpanimationV1_fp16.onnx",
                 "vectorclean_2x_fp16.onnx",
+                "vectorclean_2x_fp32.onnx",
                 "2x_ModernSpanimationV1.onnx",
                 "2x_HFA2k_LUDVAE_SPAN_fp16.onnx",
                 "2x_HFA2k_LUDVAE_SPAN.onnx",
                 "span_art_2x_fp16.onnx",
                 "span_art_2x.onnx",
+            ],
+            ModelKind::Upscale4xExternal => &[
                 "RealESRGAN_x4plus_anime_6B_fp16.onnx",
                 "RealESRGAN_x4plus_anime_6B.onnx",
+                "realesr-animevideov3_x4_fp16.onnx",
+                "realesr-animevideov3_x4.onnx",
             ],
             ModelKind::SpanPhoto => &[
                 "2x_NomosUni_span_multijpg_fp16.onnx",
@@ -110,6 +130,14 @@ impl ModelKind {
                 "pathrefiner_128_fp16.onnx",
                 "pathrefiner_128_fp32.onnx",
             ],
+            ModelKind::LineArtContour => &[
+                "lineart/contour.onnx",
+                "contour.onnx",
+            ],
+            ModelKind::LineArtSketch => &[
+                "lineart/opensketch.onnx",
+                "opensketch.onnx",
+            ],
             ModelKind::OcrDet => &[
                 "ppocrv5_mobile_det.onnx",
                 "ppocrv5_det.onnx",
@@ -141,12 +169,15 @@ impl ModelKind {
     pub fn label(self) -> &'static str {
         match self {
             ModelKind::SpanArt => "SPAN 2× Ilustrasi & Logo",
+            ModelKind::Upscale4xExternal => "Upscale 4× Eksternal (Real-ESRGAN Anime)",
             ModelKind::SpanPhoto => "SPAN 2× Bersihkan JPEG / Foto",
             ModelKind::RestoreLogo => "Pulihkan logo/flat-art (inkvec 1×)",
             ModelKind::InkFlat => "Pemisah 2-Layer Tinta + Warna (ConvNeXt-Tiny)",
             ModelKind::Restore1x => "Restorasi Anti-Halo 1× (ConvNeXt-Base 2-Head)",
             ModelKind::VectorRefine => "Perapi Warna 1× (VectorRefine)",
             ModelKind::PathRefiner => "Perapi Sudut & Kurva SVG (PathRefiner 128)",
+            ModelKind::LineArtContour => "Ekstraktor Line Art Kontur (contour.onnx)",
+            ModelKind::LineArtSketch => "Ekstraktor Sketsa Pensil (opensketch.onnx)",
             ModelKind::OcrDet => "Deteksi Teks OCR (PP-OCRv5 Mobile)",
             ModelKind::OcrRec => "Baca Teks Latin OCR (PP-OCRv5)",
             ModelKind::FontDna => "Analisis Gaya Font 3-Gate (FontDNA-V2)",
@@ -158,13 +189,18 @@ impl ModelKind {
     pub fn license(self) -> &'static str {
         match self {
             ModelKind::SpanArt | ModelKind::SpanPhoto => "MIT / CC-BY",
+            ModelKind::Upscale4xExternal => "BSD-3-Clause",
             ModelKind::RestoreLogo
             | ModelKind::InkFlat
             | ModelKind::Restore1x
             | ModelKind::OcrDet
             | ModelKind::OcrRec
             | ModelKind::StoriaFont => "Apache-2.0",
-            ModelKind::VectorRefine | ModelKind::PathRefiner | ModelKind::FontDna => "MIT",
+            ModelKind::VectorRefine
+            | ModelKind::PathRefiner
+            | ModelKind::LineArtContour
+            | ModelKind::LineArtSketch
+            | ModelKind::FontDna => "MIT",
             ModelKind::RemoveBg => "MIT / Apache-2.0",
         }
     }
@@ -173,11 +209,14 @@ impl ModelKind {
     pub fn scale(self) -> u32 {
         match self {
             ModelKind::SpanArt | ModelKind::SpanPhoto => 2,
+            ModelKind::Upscale4xExternal => 4,
             ModelKind::RestoreLogo
             | ModelKind::InkFlat
             | ModelKind::Restore1x
             | ModelKind::VectorRefine
             | ModelKind::PathRefiner
+            | ModelKind::LineArtContour
+            | ModelKind::LineArtSketch
             | ModelKind::OcrDet
             | ModelKind::OcrRec
             | ModelKind::FontDna
@@ -189,18 +228,34 @@ impl ModelKind {
     pub fn expected_bytes_approx(self) -> &'static str {
         match self {
             ModelKind::SpanArt => "~0.8–4 MB",
+            ModelKind::Upscale4xExternal => "~17–34 MB",
             ModelKind::SpanPhoto => "~2–4 MB",
             ModelKind::RestoreLogo => "~38–76 MB",
             ModelKind::InkFlat => "~56 MB",
             ModelKind::Restore1x => "~180–190 MB",
             ModelKind::VectorRefine => "~0.8 MB",
             ModelKind::PathRefiner => "~15 MB",
+            ModelKind::LineArtContour => "~8.3 MB",
+            ModelKind::LineArtSketch => "~8.3 MB",
             ModelKind::OcrDet => "~4.7 MB",
             ModelKind::OcrRec => "~7.5 MB",
             ModelKind::FontDna => "~8.5 MB",
             ModelKind::StoriaFont => "~62 MB",
             ModelKind::RemoveBg => "~4.7–88 MB",
         }
+    }
+
+    /// True for heavy models (> 40 MB) that should be lazily loaded and evicted
+    /// after inference to keep peak RAM safely under ~12 GB.
+    pub fn is_heavy(self) -> bool {
+        matches!(
+            self,
+            ModelKind::InkFlat
+                | ModelKind::Restore1x
+                | ModelKind::RestoreLogo
+                | ModelKind::StoriaFont
+                | ModelKind::Upscale4xExternal
+        )
     }
 
     /// Resolves the first existing model file in `dir`, or returns the primary expected path.
