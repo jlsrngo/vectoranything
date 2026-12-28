@@ -166,8 +166,13 @@ pub fn trace_with_kernel(
                 if fg[i] < 96 {
                     let p = i * 4;
                     if work[p + 3] != 0 {
-                        work[p + 3] = 0;
-                        paper_pixels_cleaned += 1;
+                        // Safety gate: never erase ink/colored text or logos (e.g. phone numbers / checkerboards)
+                        // that a salient-object mask might miss. Only drop pixels that actually look like paper/bg.
+                        let (lum, chr) = luma_chroma(work[p], work[p + 1], work[p + 2]);
+                        if lum >= 200.0 && chr <= 28 {
+                            work[p + 3] = 0;
+                            paper_pixels_cleaned += 1;
+                        }
                     }
                 }
             }

@@ -713,6 +713,17 @@ fn detect_sr_scale(entry: &mut CachedSession, model_path: &Path) -> Result<u32, 
     if let Some(s) = entry.sr_scale {
         return Ok(s);
     }
+    let lower = model_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // Known 1× restoration/de-grain architectures (especially Swin/SCUNet whose window stages
+    // reject tiny 16×16 probe tensors).
+    if lower.contains("scunet") || lower.contains("nafnet") || lower.contains("swinir_denoise") {
+        entry.sr_scale = Some(1);
+        return Ok(1);
+    }
     // Check static output/input dimensions first; otherwise run a tiny 16×16 probe.
     let probe = 16usize;
     let zeros = vec![0.5f32; 3 * probe * probe];
@@ -773,8 +784,15 @@ fn run_onnx_sr(
         };
         let backend = entry.backend;
 
+        let lower_name = model_name.to_ascii_lowercase();
+        let pad_mod = if lower_name.contains("scunet") || lower_name.contains("swin") {
+            64u32
+        } else {
+            16u32
+        };
+
         let (out_rgb, out_w, out_h) = process_tiled_rgb(&rgb, width, height, cfg, |tile, tw, th| {
-            let (padded, pw, ph) = pad_rgb_replicate_mod(tile, tw, th, 16);
+            let (padded, pw, ph) = pad_rgb_replicate_mod(tile, tw, th, pad_mod);
             let (pwu, phu) = (pw as usize, ph as usize);
             let plane = pwu * phu;
             let mut chw = vec![0.0f32; 3 * plane];
