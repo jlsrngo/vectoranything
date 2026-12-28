@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use crate::cleanup::restore_comic_hatching_rgba;
+use crate::cleanup::{SvgPostConfig, optimize_svg_geometry_and_colors, restore_comic_hatching_rgba};
 use crate::halftone_kernel::{
     HalftoneConfig, extract_halftone_dots, inject_svg_layer, render_halftone_svg_group,
 };
@@ -46,6 +46,9 @@ pub struct KernelConfig {
     /// When `true`, cleans crumpled paper background via `fg_mask`, `region_classes`,
     /// or border-connected pure-math `BgPaper` tiles (preserving interior whites!).
     pub normalize_paper_bg: bool,
+    /// When `true`, promotes near-straight curve stretches to exact `L` lines, locks hard
+    /// corners, and consolidates near-duplicate fill colors via OKLab ΔE.
+    pub optimize_geometry: bool,
     pub halftone: HalftoneConfig,
 }
 
@@ -57,6 +60,7 @@ impl Default for KernelConfig {
             emit_halftone_circles: true,
             restore_hatching: true,
             normalize_paper_bg: true,
+            optimize_geometry: true,
             halftone: HalftoneConfig::default(),
         }
     }
@@ -267,6 +271,23 @@ pub fn trace_with_kernel(
         trace.transparent = true;
     }
 
+    // 5b. Pure-Rust straight-line promotion, sharp corner locking & OKLab swatch dedup.
+    // Run before semantic `<g id="obj-...">` grouping and halftone/hatching injection.
+    if cfg.optimize_geometry {
+        let scale = (width.max(height) as f64 / 1200.0).clamp(0.75, 2.5);
+        let post_cfg = SvgPostConfig {
+            corner_angle_deg: 36.0,
+            line_fit_tolerance: 0.75 * scale,
+            min_line_len: 4.0 * scale,
+            merge_color_delta_e: 0.028,
+            min_path_area: 4.0 * scale * scale,
+            simplify_tol_px: 0.9 * scale,
+        };
+        let (opt_svg, post_stats) = optimize_svg_geometry_and_colors(&trace.svg, &post_cfg);
+        trace.svg = opt_svg;
+        trace.paths = post_stats.paths_after;
+    }
+
     // 6. Optional parametric semantic object grouping (run before injecting overlay layers
     //    so `<g id="Arsir">` and `<g id="Halftone">` stay cleanly separated).
     let mut object_groups = 0usize;
@@ -369,5 +390,49 @@ mod tests {
         assert!(out.trace.svg.contains(r#"<g id="Halftone">"#));
         assert_eq!(out.trace.svg.matches("<circle ").count(), 9);
         assert!(out.trace.svg.ends_with("</svg>"));
+    }
+
+    #[test]
+    fn kernel_optimize_geometry_preserves_valid_svg_and_layers() {
+        let (w, h) = (128u32, 128u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        let mut hmask = vec![0u8; (w * h) as usize];
+        for y in 24..104 {
+            for x in 24..104 {
+                let i = (y * w + x) as usize;
+                rgba[i * 4] = 98;
+                rgba[i * 4 + 1] = 141;
+                rgba[i * 4 + 2] = 165;
+            }
+        }
+        // Single halftone dot mask.
+        for y in 60..66 {
+            for x in 60..66 {
+                let d = (x as f32 + 0.5 - 63.0).hypot(y as f32 + 0.5 - 63.0);
+                if d <= 2.4 {
+                    let i = (y * w + x) as usize;
+                    hmask[i] = 240;
+                    rgba[i * 4] = 15;
+                    rgba[i * 4 + 1] = 15;
+                    rgba[i * 4 + 2] = 15;
+                }
+            }
+        }
+        let cfg = KernelConfig {
+            base_settings: Preset::Ilustrasi.settings(),
+            base_options: Preset::Ilustrasi.options(),
+            optimize_geometry: true,
+            ..KernelConfig::default()
+        };
+        let perception = PerceptionBundle {
+            halftone_mask: Some(&hmask),
+            ..PerceptionBundle::default()
+        };
+        let out = trace_with_kernel(&rgba, w, h, &perception, &cfg).expect("opt kernel trace");
+        assert!(out.trace.svg.starts_with("<svg"));
+        assert!(out.trace.svg.ends_with("</svg>"));
+        assert!(out.trace.svg.contains(r#"<g id="Halftone">"#));
+        assert_eq!(out.trace.svg.matches("<circle ").count(), 1);
+        assert!(out.trace.paths >= 1);
     }
 }

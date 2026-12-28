@@ -65,10 +65,21 @@ pub(super) fn fit_rgba_to_detail(
         return Err("Dimensi gambar tidak valid.".into());
     }
     // When AI already enhanced the image cleanly, avoid blurring it back with CatmullRom upscaling;
-    // only downscale if the AI output exceeds the target budget for the chosen detail level.
-    if !upscale_small && tw > w && th > h {
-        tw = w;
-        th = h;
+    // keep higher resolution up to 2400px (4.8 MP) so crisp 2× edges stay sharp before tracing.
+    if !upscale_small {
+        let cur_max = w.max(h) as f64;
+        let max_side = 2400.0;
+        let mut scale = if cur_max > max_side {
+            max_side / cur_max
+        } else {
+            1.0
+        };
+        let area = (w as f64 * scale) * (h as f64 * scale);
+        if area > 4_800_000.0 {
+            scale *= (4_800_000.0 / area).sqrt();
+        }
+        tw = (w as f64 * scale).round().max(1.0) as u32;
+        th = (h as f64 * scale).round().max(1.0) as u32;
     }
     if w == tw && h == th {
         return Ok((rgba, w, h));

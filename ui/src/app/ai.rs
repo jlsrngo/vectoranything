@@ -35,7 +35,7 @@ pub(super) fn max_input_side_for_path(model_path: &Path, default_scale: u32) -> 
         .to_ascii_lowercase();
     if lower.contains("x4") || lower.contains("4x") {
         384
-    } else if lower.contains("1x") || lower.contains("restorer") {
+    } else if lower.contains("vectorclean") || lower.contains("1x") || lower.contains("restorer") {
         1280
     } else if lower.contains("2x") || lower.contains("x2") {
         768
