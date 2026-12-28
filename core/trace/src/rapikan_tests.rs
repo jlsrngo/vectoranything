@@ -147,7 +147,7 @@ fn jagged_1px_line_becomes_straight_and_square_stays_90_deg() {
         pts.push(Point::new(20.0, 80.0 - i as f64 * 1.5));
     }
     let style = Style {
-        step: 0.5,
+        step: 0.25,
         tol: 0.35,
         line_tol: 0.35,
         corner_deg: 60.0,

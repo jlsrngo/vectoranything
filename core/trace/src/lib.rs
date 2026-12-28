@@ -97,3 +97,24 @@ pub use pipeline::{TraceResult, TraceSteps, TracedPath, trace, trace_watched, tr
 #[cfg(test)]
 use pipeline::{clear_background, label_extents};
 pub use raster::{MAX_PIXELS, MAX_SOURCE_PIXELS, Raster, TraceError, fit_size};
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::Raster;
+
+    /// Encodes `img` to JPEG at `quality` (1..=100) and decodes it back to RGBA8 for round-trip tests.
+    pub(crate) fn through_jpeg(img: &Raster, quality: u8) -> Raster {
+        let mut rgb = Vec::with_capacity((img.width * img.height * 3) as usize);
+        for px in img.rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        let mut bytes = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality);
+        enc.encode(&rgb, img.width, img.height, image::ExtendedColorType::Rgb8)
+            .expect("encode jpeg");
+        let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+            .expect("decode jpeg")
+            .to_rgba8();
+        Raster::new(decoded.width(), decoded.height(), decoded.into_raw()).expect("raster")
+    }
+}

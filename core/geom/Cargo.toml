@@ -8,3 +8,7 @@ description = "2D vector drawing kernel for VectorAnything trace engine"
 [dependencies]
 kurbo = { version = "0.13", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "1"
+serde_json = "1"
