@@ -1,8 +1,10 @@
 //! Merges dirty near-neutral dark charcoal AA bins into true ink and collapses twin swatches.
 
+use std::collections::HashMap;
+
 use trace::{Quantized, TRANSPARENT};
 
-use super::color_math::rgb_dist;
+use super::color_math::{rgb_dist, rgb_dist2, segment_offset};
 
 /// Absorbs fake dark-neutral charcoal transition swatches (e.g. `#292c2f` created by
 /// anti-aliased black ink blending with fills) into true black ink, and merges
@@ -113,6 +115,156 @@ pub(crate) fn surviving_swatches(q: &Quantized) -> Vec<[u8; 3]> {
     idxs.into_iter().map(|i| q.palette[i]).collect()
 }
 
+/// Merges very small residual swatches (share `<= 0.8%` of opaque pixels, e.g. `#700411`
+/// along a red↔black circle edge) into their touching neighbors **only** if the swatch
+/// color is either:
+/// 1. a linear blend lying tightly along the RGB segment between two touching neighbors, or
+/// 2. closely similar (`rgb_dist <= 45.0`) to a touching neighbor.
+///
+/// True neutral black ink (`luma < 24 && chroma <= 18`) and genuinely distinct small accents
+/// (such as a bright blue eye or yellow sparkle) are strictly preserved.
+pub(crate) fn merge_tiny_fringe_swatches(
+    q: &mut Quantized,
+    orig_rgba: &[u8],
+    w: usize,
+    h: usize,
+) -> usize {
+    let k = q.palette.len();
+    let n = w * h;
+    if k < 3 || n == 0 || q.labels.len() != n || orig_rgba.len() < n * 4 {
+        return 0;
+    }
+
+    let mut counts = vec![0usize; k];
+    let mut total_opaque = 0usize;
+    for &l in &q.labels {
+        if l != TRANSPARENT && (l as usize) < k {
+            counts[l as usize] += 1;
+            total_opaque += 1;
+        }
+    }
+    if total_opaque < 200 {
+        return 0;
+    }
+
+    let mut active_count = counts.iter().filter(|&&c| c > 0).count();
+    if active_count <= 2 {
+        return 0;
+    }
+
+    let luma = |c: [u8; 3]| -> f64 { 0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64 };
+    let chroma = |c: [u8; 3]| -> u8 { c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]) };
+    let to_f64 = |c: [u8; 3]| -> [f64; 3] { [c[0] as f64, c[1] as f64, c[2] as f64] };
+
+    // Sort tiny candidate swatches ascending by pixel count.
+    let mut candidates: Vec<usize> = (0..k)
+        .filter(|&i| {
+            let c = counts[i];
+            c > 0 && (c as f64) <= (total_opaque as f64) * 0.008 && !(luma(q.palette[i]) < 24.0 && chroma(q.palette[i]) <= 18)
+        })
+        .collect();
+    candidates.sort_by_key(|&i| counts[i]);
+
+    let mut merged = 0usize;
+    for ci in candidates {
+        if active_count <= 2 || counts[ci] == 0 {
+            continue;
+        }
+        let lbl = ci as u16;
+        let mut border: HashMap<u16, usize> = HashMap::new();
+        let mut pixels = Vec::with_capacity(counts[ci]);
+        for i in 0..n {
+            if q.labels[i] != lbl {
+                continue;
+            }
+            pixels.push(i);
+            let (x, y) = (i % w, i / w);
+            for nb in [
+                (x > 0).then(|| i - 1),
+                (x + 1 < w).then(|| i + 1),
+                (y > 0).then(|| i - w),
+                (y + 1 < h).then(|| i + w),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let nl = q.labels[nb];
+                if nl != lbl && nl != TRANSPARENT && (nl as usize) < k {
+                    *border.entry(nl).or_insert(0) += 1;
+                }
+            }
+        }
+        if border.is_empty() {
+            continue;
+        }
+        let mut nbrs: Vec<(u16, usize)> = border.into_iter().collect();
+        nbrs.sort_by(|a, b| b.1.cmp(&a.1));
+        let top = nbrs.len().min(6);
+        let c_self = to_f64(q.palette[ci]);
+
+        // Condition 1: tight linear blend between two touching neighbors (e.g. #700411 between red and black).
+        let mut best_pair: Option<(u16, u16, f64)> = None;
+        for i in 0..top {
+            for j in (i + 1)..top {
+                let (a, b) = (nbrs[i].0, nbrs[j].0);
+                let (ca, cb) = (to_f64(q.palette[a as usize]), to_f64(q.palette[b as usize]));
+                let seg_len = rgb_dist(ca, cb);
+                if seg_len < 30.0 {
+                    continue;
+                }
+                if let Some(off) = segment_offset(c_self, ca, cb, seg_len) {
+                    let ratio = off / seg_len;
+                    if off <= 34.0 && ratio <= 0.24 && best_pair.is_none_or(|(_, _, br)| ratio < br) {
+                        best_pair = Some((a, b, ratio));
+                    }
+                }
+            }
+        }
+
+        if let Some((a, b, _)) = best_pair {
+            let (ca, cb) = (to_f64(q.palette[a as usize]), to_f64(q.palette[b as usize]));
+            let mut moved_a = 0usize;
+            let mut moved_b = 0usize;
+            for idx in pixels {
+                let p = idx * 4;
+                let px = [orig_rgba[p] as f64, orig_rgba[p + 1] as f64, orig_rgba[p + 2] as f64];
+                if rgb_dist2(px, ca) <= rgb_dist2(px, cb) {
+                    q.labels[idx] = a;
+                    moved_a += 1;
+                } else {
+                    q.labels[idx] = b;
+                    moved_b += 1;
+                }
+            }
+            counts[a as usize] += moved_a;
+            counts[b as usize] += moved_b;
+            counts[ci] = 0;
+            active_count -= 1;
+            merged += 1;
+            continue;
+        }
+
+        // Condition 2: closely similar to a touching neighbor.
+        if let Some((best_nb, _best_dist)) = nbrs
+            .iter()
+            .take(top)
+            .map(|&(nl, _)| (nl, rgb_dist(c_self, to_f64(q.palette[nl as usize]))))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|&(_, d)| d <= 45.0)
+        {
+            for idx in pixels {
+                q.labels[idx] = best_nb;
+            }
+            counts[best_nb as usize] += counts[ci];
+            counts[ci] = 0;
+            active_count -= 1;
+            merged += 1;
+        }
+    }
+
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,4 +303,45 @@ mod tests {
         assert_eq!(kept[1], [236, 168, 118]);
     }
 
+    #[test]
+    fn merges_tiny_maroon_fringe_but_preserves_distinct_blue_accent() {
+        let (w, h) = (40usize, 40usize); // 1600 px; <= 0.8% = <= 12 px
+        let mut labels = vec![0u16; w * h]; // black outer
+        let mut orig = vec![0u8; w * h * 4];
+        let palette = vec![
+            [12, 12, 14],    // 0: black bg
+            [220, 32, 36],   // 1: red circle
+            [112, 4, 17],    // 2: #700411 tiny blend fringe
+            [35, 130, 245],  // 3: distinct tiny blue accent
+        ];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let l = if (10..30).contains(&x) && (10..30).contains(&y) {
+                    1u16
+                } else {
+                    0u16
+                };
+                labels[i] = l;
+            }
+        }
+        // 6 pixels of #700411 along the red<->black seam (0.375% share)
+        for x in 12..18 {
+            labels[10 * w + x] = 2;
+        }
+        // 6 pixels of distinct bright blue along the seam (0.375% share)
+        for x in 22..28 {
+            labels[29 * w + x] = 3;
+        }
+        for (i, &l) in labels.iter().enumerate() {
+            let c = palette[l as usize];
+            orig[i * 4..i * 4 + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+
+        let mut q = Quantized { labels, palette };
+        let merged = merge_tiny_fringe_swatches(&mut q, &orig, w, h);
+        assert_eq!(merged, 1, "only #700411 fringe should merge");
+        assert!(!q.labels.contains(&2), "#700411 blend fringe must be absorbed");
+        assert!(q.labels.contains(&3), "distinct bright blue accent must be preserved");
+    }
 }

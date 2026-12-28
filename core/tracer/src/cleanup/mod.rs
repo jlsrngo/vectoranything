@@ -21,7 +21,9 @@ pub use gray_halo::{
 };
 pub use hatch_restore::{HatchRestoreReport, HatchStroke, restore_comic_hatching_rgba};
 pub(crate) use ink_gaps::{close_ink_gaps_mask, close_small_ink_breaks_rgba};
-pub(crate) use ink_merge::{merge_dirty_ink_and_twin_swatches, surviving_swatches};
+pub(crate) use ink_merge::{
+    merge_dirty_ink_and_twin_swatches, merge_tiny_fringe_swatches, surviving_swatches,
+};
 pub(crate) use neutral_aa::guard_neutral_ink_white_aa;
 pub use pathref_gate::{
     RefinerWindow, rdp_simplify, select_jaggy_refiner_windows,

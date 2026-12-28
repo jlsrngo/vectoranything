@@ -4,7 +4,7 @@ use super::antijag::antijag_fair;
 use super::bezier::{fit_cubics, tangent};
 use super::geom::{
     Cubic, all_within, arc_cubics, circle_fit, find_corners, finite, resample_closed, resample_open, sample_cubics, smooth_closed, smooth_open,
-    taubin_closed, taubin_pinned, wide_pinned_kernel,
+    smooth_pinned, taubin_closed, taubin_pinned, wide_pinned_kernel,
 };
 use super::merge::consolidate_cubics;
 use super::restore::{RestoreParams, restore_corners};
@@ -110,7 +110,7 @@ fn snap_line(run: &[Point], st: &Style, stats: &mut Stats, segs: &mut Vec<Cubic>
         // Orthogonal least-squares (PCA) fallback catches straight diagonals whose
         // endpoints were slightly pulled by a corner or anti-aliasing step.
         let rap = st.rapikan_unit();
-        if run.len() >= 8 && len >= 6.0 {
+        if rap > 0.0 && run.len() >= 8 && len >= 6.0 {
             let inv_n = 1.0 / run.len() as f64;
             let (mut mx, mut my) = (0.0, 0.0);
             for p in run {
@@ -145,8 +145,8 @@ fn snap_line(run: &[Point], st: &Style, stats: &mut Stats, segs: &mut Vec<Cubic>
             if rap > 0.0 && len >= 8.0 {
                 let mean = Point::new(mx, my);
                 let max_osc_dev = (2.0 * rap).max(st.line_tol);
-                let max_flat_dev = if len >= 16.0 {
-                    (0.008 * len).clamp(st.line_tol, 1.0 * rap)
+                let max_flat_dev = if len >= 16.0 && rap > st.line_tol {
+                    (0.008 * len).clamp(st.line_tol, rap)
                 } else {
                     0.0
                 };
@@ -226,16 +226,28 @@ fn fit_run(run: &[Point], sg: f64, st: &Style, stats: &mut Stats, segs: &mut Vec
         }
         return;
     }
-    if st.rapikan_unit() > 0.0 && snap_line(run, st, stats, segs) {
+    let rap = st.rapikan_unit();
+    if rap > 0.0 && snap_line(run, st, stats, segs) {
         return;
     }
-    let sm = if st.contour { taubin_pinned(run, sg) } else { smooth_open(run, sg) };
+    let run_owned;
+    let run_for_smooth = if rap > 0.0 && run.len() >= 12 {
+        let step = (run[0].distance(run[1])).max(st.step);
+        run_owned = antijag_fair(run, false, step, 2).0;
+        run_owned.as_slice()
+    } else {
+        run
+    };
+    let sm = if st.contour {
+        if rap > 0.0 { taubin_pinned(run_for_smooth, sg) } else { smooth_pinned(run_for_smooth, sg) }
+    } else {
+        smooth_open(run_for_smooth, sg)
+    };
     if snap_line(&sm, st, stats, segs) {
         return;
     }
     let (Some(&a), Some(&b)) = (sm.first(), sm.last()) else { return };
     let len = a.distance(b);
-    let rap = st.rapikan_unit();
     let eff_circle_tol = if rap > 0.0 {
         st.circle_tol.max(0.25 + 0.10 * rap)
     } else {
@@ -265,8 +277,12 @@ fn fit_run(run: &[Point], sg: f64, st: &Style, stats: &mut Stats, segs: &mut Vec
         return;
     }
     let fitted = fit_cubics(&sm, tangent(&sm, 0, 4, 1), tangent(&sm, sm.len() - 1, 4, -1), st.tol);
-    let merge_tol = if st.contour { st.tol * 1.25 } else { st.tol * 1.05 };
-    segs.extend(consolidate_cubics(fitted, false, merge_tol));
+    if rap > 0.0 {
+        let merge_tol = if st.contour { st.tol * 1.25 } else { st.tol * 1.05 };
+        segs.extend(consolidate_cubics(fitted, false, merge_tol));
+    } else {
+        segs.extend(fitted);
+    }
 }
 
 /// The open run `p` as cubic Béziers from its first point to its last, both kept exactly: cut at
@@ -333,7 +349,7 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
     if !sane(&segs) {
         segs.clear();
         whole(&mut segs);
-    } else if segs.len() >= 2 {
+    } else if rap > 0.0 && segs.len() >= 2 {
         let merge_tol = if st.contour { st.tol * 1.25 } else { st.tol * 1.05 };
         segs = consolidate_cubics(segs, false, merge_tol);
     }
@@ -343,9 +359,6 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
 fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> {
     let (mut r, step) = resample_closed(p, st.step)?;
     let rap = st.rapikan_unit();
-    if st.snap || st.contour || rap > 0.0 {
-        r = antijag_fair(&r, true, step, 2).0;
-    }
     let sg = st.sigma / step;
     let light = (0.18 / step).max(1.0);
     let s0 = smooth_closed(&r, light);
@@ -376,9 +389,73 @@ fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> 
     }
     corners.sort_unstable();
     corners.dedup();
+    if rap > 0.0 && corners.len() >= 3 {
+        let max_jag = (2.0 * rap).max(st.line_tol);
+        // Iteratively drop interior corners that lie strictly inside a <= 2 px oscillating band
+        // between their neighboring corners (keeps 90° box corners, octagons, and large teeth > 2 px).
+        let n_r = r.len();
+        let mut changed = true;
+        while changed && corners.len() >= 3 {
+            changed = false;
+            let mut keep = Vec::with_capacity(corners.len());
+            let m = corners.len();
+            for ci in 0..m {
+                let prev = corners[(ci + m - 1) % m];
+                let curr = corners[ci];
+                let next = corners[(ci + 1) % m];
+                let (a, b) = (r[prev], r[next]);
+                let d = b - a;
+                let len = d.hypot();
+                let mut can_drop = false;
+                if len >= 1.5 && len.is_finite() && n_r >= 32 {
+                    let mw = ((8.0 / step).round() as usize).clamp(4, n_r / 8);
+                    let half = (mw / 2).max(2);
+                    let block_avg = |start: isize, end: isize| -> Point {
+                        let (mut sx, mut sy, mut cnt) = (0.0, 0.0, 0.0);
+                        for k in start..=end {
+                            let q = r[(curr as isize + k).rem_euclid(n_r as isize) as usize];
+                            sx += q.x;
+                            sy += q.y;
+                            cnt += 1.0;
+                        }
+                        Point::new(sx / cnt, sy / cnt)
+                    };
+                    let vin = block_avg(-(half as isize), -1) - block_avg(-(mw as isize), -(half as isize) - 1);
+                    let vout = block_avg(half as isize + 1, mw as isize) - block_avg(1, half as isize);
+                    let macro_turn = vin.cross(vout).atan2(vin.dot(vout)).abs().to_degrees();
+                    if macro_turn < eff_corner_deg {
+                        let nrm = kurbo::Vec2::new(-d.y, d.x) / len;
+                        let span = if next <= prev { next + n_r - prev } else { next - prev };
+                        if span >= 2 && span < n_r / 2 {
+                            let max_d = (0..=span)
+                                .map(|k| (r[(prev + k) % n_r] - a).dot(nrm).abs())
+                                .fold(0.0f64, f64::max);
+                            let curr_dev = (r[curr] - a).dot(nrm).abs();
+                            if max_d <= max_jag && curr_dev <= max_jag {
+                                can_drop = true;
+                            }
+                        }
+                    }
+                }
+                if can_drop && !changed {
+                    changed = true;
+                } else {
+                    keep.push(curr);
+                }
+            }
+            if changed {
+                corners = keep;
+            }
+        }
+    }
     let n = r.len();
     if corners.is_empty() {
-        let s = if st.contour { taubin_closed(&r, sg) } else { smooth_closed(&r, sg) };
+        let base = if rap > 0.0 { antijag_fair(&r, true, step, 2).0 } else { r };
+        let s = if st.contour {
+            if rap > 0.0 { taubin_closed(&base, sg) } else { smooth_closed(&base, sg) }
+        } else {
+            smooth_closed(&base, sg)
+        };
         let eff_circle_tol = if rap > 0.0 {
             st.circle_tol.max(0.25 + 0.55 * rap)
         } else {
@@ -407,8 +484,11 @@ fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> 
         let mut q = s;
         q.push(a);
         let fitted = fit_cubics(&q, t, -t, st.tol);
-        let merge_tol = if st.contour { st.tol * 1.25 } else { st.tol * 1.05 };
-        return Some(consolidate_cubics(fitted, true, merge_tol));
+        if rap > 0.0 {
+            let merge_tol = if st.contour { st.tol * 1.25 } else { st.tol * 1.05 };
+            return Some(consolidate_cubics(fitted, true, merge_tol));
+        }
+        return Some(fitted);
     }
     let mut segs: Vec<Cubic> = Vec::new();
     for (ci, &i0) in corners.iter().enumerate() {
@@ -420,8 +500,49 @@ fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> 
     if segs.is_empty() {
         return None;
     }
-    let merge_tol = if st.contour { st.tol * 1.2 } else { st.tol };
-    Some(consolidate_cubics(segs, true, merge_tol))
+    if rap > 0.0 {
+        let max_jag = (2.0 * rap).max(st.line_tol);
+        let is_line_seg = |c: &Cubic| {
+            let (a, b) = (c[0], c[3]);
+            let d = b - a;
+            let len = d.hypot();
+            if len < 1e-6 {
+                return true;
+            }
+            let nrm = kurbo::Vec2::new(-d.y, d.x) / len;
+            (c[1] - a).dot(nrm).abs() <= 1e-4 && (c[2] - a).dot(nrm).abs() <= 1e-4
+        };
+        let mut changed = true;
+        while changed && segs.len() > 2 {
+            changed = false;
+            let m = segs.len();
+            for i in 0..m {
+                let j = (i + 1) % m;
+                if !is_line_seg(&segs[i]) || !is_line_seg(&segs[j]) {
+                    continue;
+                }
+                let (a, p, b) = (segs[i][0], segs[i][3], segs[j][3]);
+                let (d1, d2, chord) = (p - a, b - p, b - a);
+                let clen = chord.hypot();
+                if clen < 1.0 || d1.hypot() < 1e-6 || d2.hypot() < 1e-6 {
+                    continue;
+                }
+                let turn = d1.cross(d2).atan2(d1.dot(d2)).abs().to_degrees();
+                let nrm = kurbo::Vec2::new(-chord.y, chord.x) / clen;
+                let dev = (p - a).dot(nrm).abs();
+                if (turn < 40.0 || (d1.hypot() <= 3.5 * rap && d2.hypot() <= 3.5 * rap)) && dev <= max_jag {
+                    segs[i] = line_cubic(a, b);
+                    segs.remove(j);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        let merge_tol = if st.contour { st.tol * 1.2 } else { st.tol };
+        Some(consolidate_cubics(segs, true, merge_tol))
+    } else {
+        Some(segs)
+    }
 }
 
 fn sane(segs: &[Cubic]) -> bool {
@@ -445,7 +566,7 @@ pub(crate) fn fit_outline(p: &[Point], st: &Style, stats: &mut Stats) -> Option<
     let reference = resample_closed(p, st.check_step / 0.3).map_or_else(
         || p.to_vec(),
         |(d, step)| {
-            let base = if st.snap || st.contour || rap > 0.0 { antijag_fair(&d, true, step, 3).0 } else { d };
+            let base = if rap > 0.0 { antijag_fair(&d, true, step, 3).0 } else { d };
             if st.contour { smooth_closed(&base, st.sigma / step) } else { base }
         },
     );
