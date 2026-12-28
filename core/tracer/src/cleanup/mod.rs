@@ -32,7 +32,9 @@ pub use pathref_gate::{
     select_jaggy_refiner_windows_unlocked,
 };
 pub(crate) use region_palette::{consolidate_quantized_by_dark_walls, consolidate_region_palettes};
-pub(crate) use slivers::{absorb_slivers_and_false_hues, apply_cleaned_labels};
+pub(crate) use slivers::{
+    absorb_enclosed_counter_false_hues, absorb_slivers_and_false_hues, apply_cleaned_labels,
+};
 pub(crate) use smooth_walls::smooth_region_labels_inside_walls;
 pub(crate) use stray_islands::absorb_stray_islands_in_ink_regions;
 pub use svg_post::{SvgPostConfig, SvgPostStats, inspect_svg_stats, optimize_svg_geometry_and_colors};

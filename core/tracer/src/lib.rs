@@ -892,8 +892,10 @@ fn clean_for_trace(
         cleanup::consolidate_quantized_by_dark_walls(&mut q, w, h, color_merge)
     };
     let a1 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
+    let c1 = cleanup::absorb_enclosed_counter_false_hues(&mut q, &raster.rgba, w, h);
     trace::denoise(&mut q.labels, w, h, params.noise as usize);
     let a2 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
+    let c2 = cleanup::absorb_enclosed_counter_false_hues(&mut q, &raster.rgba, w, h);
     trace::denoise(&mut q.labels, w, h, params.noise as usize);
     let tiny_merged = if color_merge != ColorMerge::Ringan {
         cleanup::merge_tiny_fringe_swatches(&mut q, &raster.rgba, w, h)
@@ -916,7 +918,7 @@ fn clean_for_trace(
     }
 
     let flat_interiors = !params.gradients;
-    if !flat_interiors && merged + tiny_merged + reg_merged + a1 + a2 + despiked == 0 {
+    if !flat_interiors && merged + tiny_merged + reg_merged + a1 + a2 + c1 + c2 + despiked == 0 {
         return None;
     }
     let cleaned_rgba =
