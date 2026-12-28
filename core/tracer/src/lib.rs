@@ -7,10 +7,21 @@ mod cleanup;
 mod clipen_autofit;
 mod clipen_bridge;
 mod font_curves;
+pub mod halftone_kernel;
+pub mod kernel;
+pub mod object_group;
 mod paint;
+pub mod region_map;
 mod svg;
 mod text_curves;
 mod vlm_client;
+
+pub use halftone_kernel::{
+    HalftoneConfig, HalftoneDot, extract_halftone_dots, inject_svg_layer, render_halftone_svg_group,
+};
+pub use kernel::{KernelConfig, KernelOutput, PerceptionBundle, trace_with_kernel};
+pub use object_group::{ObjectMask, group_svg_by_object_masks};
+pub use region_map::{RegionKind, RegionMap, RegionSummary, TileStats, analyze_regions};
 
 pub use cleanup::{
     HatchRestoreReport, HatchStroke, RefinerWindow, SvgPostConfig, SvgPostStats,
