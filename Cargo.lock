@@ -1373,6 +1373,7 @@ dependencies = [
  "image",
  "ort",
  "sha2",
+ "tracer",
 ]
 
 [[package]]
