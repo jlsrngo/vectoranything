@@ -451,76 +451,81 @@ fn run_inkflat_tiled_hybrid(
         .unwrap_or("inkflat_convnext_tiny_v1_fp16.onnx")
         .to_string();
 
-    let (ink_acc, flat_acc, backend) = crate::with_session(model_path, models_dir, |entry| {
-        let mut ink_acc = vec![0.0f32; w * h];
-        let mut flat_acc = vec![0.0f32; w * h * 3];
-        let mut w_acc = vec![0.0f32; w * h];
+    let (ink_acc, flat_acc, backend) = {
+        let res = crate::with_session(model_path, models_dir, |entry| {
+            let mut ink_acc = vec![0.0f32; w * h];
+            let mut flat_acc = vec![0.0f32; w * h * 3];
+            let mut w_acc = vec![0.0f32; w * h];
 
-        for &y0 in &ys {
-            for &x0 in &xs {
-                let th = (h - y0).min(tile_sz);
-                let tw = (w - x0).min(tile_sz);
-                let ph = th.div_ceil(32) * 32;
-                let pw = tw.div_ceil(32) * 32;
+            for &y0 in &ys {
+                for &x0 in &xs {
+                    let th = (h - y0).min(tile_sz);
+                    let tw = (w - x0).min(tile_sz);
+                    let ph = th.div_ceil(32) * 32;
+                    let pw = tw.div_ceil(32) * 32;
 
-                let mut chw = vec![0.0f32; 3 * ph * pw];
-                let plane = ph * pw;
-                for dy in 0..ph {
-                    let sy = (y0 + dy.min(th - 1)).min(h - 1);
-                    for dx in 0..pw {
-                        let sx = (x0 + dx.min(tw - 1)).min(w - 1);
-                        let p = (sy * w + sx) * 4;
-                        let di = dy * pw + dx;
-                        chw[di] = rgba[p] as f32 / 255.0;
-                        chw[plane + di] = rgba[p + 1] as f32 / 255.0;
-                        chw[2 * plane + di] = rgba[p + 2] as f32 / 255.0;
+                    let mut chw = vec![0.0f32; 3 * ph * pw];
+                    let plane = ph * pw;
+                    for dy in 0..ph {
+                        let sy = (y0 + dy.min(th - 1)).min(h - 1);
+                        for dx in 0..pw {
+                            let sx = (x0 + dx.min(tw - 1)).min(w - 1);
+                            let p = (sy * w + sx) * 4;
+                            let di = dy * pw + dx;
+                            chw[di] = rgba[p] as f32 / 255.0;
+                            chw[plane + di] = rgba[p + 1] as f32 / 255.0;
+                            chw[2 * plane + di] = rgba[p + 2] as f32 / 255.0;
+                        }
                     }
-                }
 
-                let inp = Tensor::from_array(([1usize, 3, ph, pw], chw))
-                    .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-                let outs = entry
-                    .session
-                    .run(ort::inputs!["rgb" => inp])
-                    .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-                let (_, o_ink) = outs["ink_alpha"]
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-                let (_, o_flat) = outs["flat_rgb"]
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+                    let inp = Tensor::from_array(([1usize, 3, ph, pw], chw))
+                        .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+                    let outs = entry
+                        .session
+                        .run(ort::inputs!["rgb" => inp])
+                        .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+                    let (_, o_ink) = outs["ink_alpha"]
+                        .try_extract_tensor::<f32>()
+                        .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+                    let (_, o_flat) = outs["flat_rgb"]
+                        .try_extract_tensor::<f32>()
+                        .map_err(|e| EnhanceError::Inference(e.to_string()))?;
 
-                for dy in 0..th {
-                    let top = if y0 == 0 { 1.0 } else { ((dy + 1) as f32 / overlap as f32).min(1.0) };
-                    let bot = if y0 + th >= h { 1.0 } else { ((th - dy) as f32 / overlap as f32).min(1.0) };
-                    let wy = top.min(bot).max(0.05);
-                    for dx in 0..tw {
-                        let lft = if x0 == 0 { 1.0 } else { ((dx + 1) as f32 / overlap as f32).min(1.0) };
-                        let rgt = if x0 + tw >= w { 1.0 } else { ((tw - dx) as f32 / overlap as f32).min(1.0) };
-                        let wt = lft.min(rgt).max(0.05) * wy;
-                        let idx = (y0 + dy) * w + (x0 + dx);
-                        let src_i = dy * pw + dx;
-                        ink_acc[idx] += o_ink[src_i].clamp(0.0, 1.0) * wt;
-                        flat_acc[idx * 3] += o_flat[src_i].clamp(0.0, 1.0) * wt;
-                        flat_acc[idx * 3 + 1] += o_flat[plane + src_i].clamp(0.0, 1.0) * wt;
-                        flat_acc[idx * 3 + 2] += o_flat[2 * plane + src_i].clamp(0.0, 1.0) * wt;
-                        w_acc[idx] += wt;
+                    for dy in 0..th {
+                        let top = if y0 == 0 { 1.0 } else { ((dy + 1) as f32 / overlap as f32).min(1.0) };
+                        let bot = if y0 + th >= h { 1.0 } else { ((th - dy) as f32 / overlap as f32).min(1.0) };
+                        let wy = top.min(bot).max(0.05);
+                        for dx in 0..tw {
+                            let lft = if x0 == 0 { 1.0 } else { ((dx + 1) as f32 / overlap as f32).min(1.0) };
+                            let rgt = if x0 + tw >= w { 1.0 } else { ((tw - dx) as f32 / overlap as f32).min(1.0) };
+                            let wt = lft.min(rgt).max(0.05) * wy;
+                            let idx = (y0 + dy) * w + (x0 + dx);
+                            let src_i = dy * pw + dx;
+                            ink_acc[idx] += o_ink[src_i].clamp(0.0, 1.0) * wt;
+                            flat_acc[idx * 3] += o_flat[src_i].clamp(0.0, 1.0) * wt;
+                            flat_acc[idx * 3 + 1] += o_flat[plane + src_i].clamp(0.0, 1.0) * wt;
+                            flat_acc[idx * 3 + 2] += o_flat[2 * plane + src_i].clamp(0.0, 1.0) * wt;
+                            w_acc[idx] += wt;
+                        }
                     }
                 }
             }
-        }
 
-        for i in 0..w * h {
-            let inv = 1.0 / w_acc[i].max(1e-6);
-            ink_acc[i] *= inv;
-            flat_acc[i * 3] *= inv;
-            flat_acc[i * 3 + 1] *= inv;
-            flat_acc[i * 3 + 2] *= inv;
-        }
-        Ok((ink_acc, flat_acc, entry.backend))
-    })?;
+            for i in 0..w * h {
+                let inv = 1.0 / w_acc[i].max(1e-6);
+                ink_acc[i] *= inv;
+                flat_acc[i * 3] *= inv;
+                flat_acc[i * 3 + 1] *= inv;
+                flat_acc[i * 3 + 2] *= inv;
+            }
+            Ok((ink_acc, flat_acc, entry.backend))
+        });
+        // Release heavy ConvNeXt-Tiny (56 MB) / ConvNeXt-Base (187 MB) immediately to protect 12 GB RAM budget.
+        crate::release_session(model_path);
+        res?
+    };
 
-    // Build boosted continuous ink mask & 2px dilated replacement mask for clean hybrid flat layer.
+    // Build boosted continuous ink mask & replacement mask for clean hybrid flat layer.
     let mut raw_mask = vec![false; w * h];
     let mut ink_rgba = vec![255u8; w * h * 4];
     for i in 0..w * h {
@@ -572,6 +577,16 @@ fn run_inkflat_tiled_hybrid(
             flat_rgba[p + 3] = rgba[p + 3];
         }
     }
+
+    // Dilate solid neighbor colors underneath the ink mask (multi-source BFS) so
+    // 2-layer Ink+Flat compositions never exhibit white hairline gaps at line/fill joints.
+    let dilate_radius = if w.max(h) >= 1200 { 4 } else { 3 };
+    crate::preprocess::dilate_flat_under_ink_rgba(&mut flat_rgba, &raw_mask, width, height, dilate_radius);
+
+    // Lock the soft grayscale ink output with SDF-style smoothing + hard threshold at high resolution.
+    let hard_thr = ((plan.ink_threshold.clamp(20, 80) as f32 / 100.0) * 255.0).round() as u8;
+    let sigma = if w.max(h) >= 1200 { 1.0 } else { 0.65 };
+    crate::preprocess::harden_ink_mask_sdf_rgba(&mut ink_rgba, width, height, hard_thr, sigma);
 
     Ok(SeparatedLayers {
         flat_rgba,

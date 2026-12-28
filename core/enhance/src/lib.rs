@@ -11,23 +11,39 @@
 //! Without the `onnx` feature (or when model files are missing), callers get a
 //! clean error and can transparently fall back to deterministic `core/tracer`.
 
+pub mod edge_palette;
 pub mod font_match;
+pub mod lineart;
 pub mod models;
 pub mod ocr_det;
+pub mod preprocess;
 pub mod smart;
 pub mod storia_font;
 pub mod tile;
 
 use std::path::{Path, PathBuf};
 
+pub use edge_palette::{
+    EdgeMaskedPaletteConfig, EdgeMaskedQuantStats, compute_sobel_edge_mask,
+    edge_masked_oklab_quantize_rgba,
+};
 pub use font_match::{
     FontCandidate, FontCategory, FontProfile, GateRejection, GateReport, MIN_PIXEL_IOU,
     pixel_iou, verify_three_gates,
 };
+pub use lineart::{extract_contour_edge_mask, extract_lineart_from_path, extract_lineart_rgba};
 pub use models::{
     ModelKind, ModelStatus, default_models_dir, discover_custom_models, inspect_models, sha256_file,
 };
-pub use ocr_det::{OcrLine, TextBbox, crop_rgba_bbox, decode_ctc, detect_and_read_text, extract_text_boxes};
+pub use ocr_det::{
+    OcrGateRejection, OcrLine, TextBbox, check_ocr_replacement_gate, crop_rgba_bbox, decode_ctc,
+    detect_and_read_text, extract_text_boxes,
+};
+pub use preprocess::{
+    SmoothKind, SolidCleanup, ThresholdMethod, bilateral_filter_rgba, bleed_transparent_rgb_rgba,
+    dilate_flat_under_ink_rgba, hard_edge_mono_rgba, harden_alpha_channel_rgba,
+    harden_ink_mask_sdf_rgba, oklab_quantize_solid_rgba, oklab_to_srgb, otsu_u8, srgb_to_oklab,
+};
 pub use smart::{
     ImageProfile, SeparatedLayers, SmartPlan, boost_saturation_rgba, inspect_image_profile,
     plan_smart_pipeline, recompose_ink_flat_rgba, separate_ink_flat_hybrid,
@@ -119,7 +135,7 @@ impl Enhancer {
         plan_smart_pipeline(self, rgba, width, height)
     }
 
-    /// Separates RGBA8 artwork into clean `flat_rgba` + `ink_rgba` layers via `InkFlat`.
+    /// Separates RGBA8 artwork into clean `flat_rgba` + `ink_rgba` layers via `InkFlat` / `Restore1x`.
     pub fn separate_ink_flat(
         &self,
         rgba: &[u8],
@@ -128,6 +144,34 @@ impl Enhancer {
         plan: SmartPlan,
     ) -> Result<SeparatedLayers, EnhanceError> {
         separate_ink_flat_hybrid(self, rgba, width, height, plan)
+    }
+
+    /// Extracts black-ink-on-white line art via `LineArtContour` or `LineArtSketch`.
+    pub fn extract_lineart(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        kind: ModelKind,
+    ) -> Result<EnhancedImage, EnhanceError> {
+        let res = extract_lineart_rgba(self, rgba, width, height, kind);
+        res
+    }
+
+    /// Explicitly drops a cached ONNX session for `kind` to reclaim RAM immediately.
+    pub fn release_model(&self, kind: ModelKind) {
+        let path = self.model_path(kind);
+        release_session(&path);
+    }
+
+    /// Releases all heavy cached ONNX sessions (> 40 MB on disk) so peak RAM stays well below ~12 GB.
+    pub fn release_heavy_sessions(&self) {
+        release_heavy_cached_sessions(40 * 1024 * 1024);
+    }
+
+    /// Releases all cached ONNX sessions.
+    pub fn clear_sessions(&self) {
+        clear_session_cache();
     }
 
     /// Runs super-resolution / restoration enhancement for a built-in `ModelKind`.
@@ -143,7 +187,23 @@ impl Enhancer {
             return Err(EnhanceError::ModelMissing(model_path));
         }
         let snap_extremes = matches!(kind, ModelKind::RestoreLogo);
-        self.enhance_rgba_from_path(rgba, width, height, &model_path, snap_extremes)
+        let tile_override = if kind == ModelKind::Upscale4xExternal {
+            Some((256u32, 16u32))
+        } else {
+            None
+        };
+        let res = self.enhance_rgba_from_path_with_tile(
+            rgba,
+            width,
+            height,
+            &model_path,
+            snap_extremes,
+            tile_override,
+        );
+        if kind.is_heavy() {
+            release_session(&model_path);
+        }
+        res
     }
 
     /// Runs any local image-to-image ONNX model (1×, 2×, 3×, or 4×; FP16 or FP32).
@@ -155,16 +215,37 @@ impl Enhancer {
         model_path: &Path,
         snap_extremes: bool,
     ) -> Result<EnhancedImage, EnhanceError> {
+        self.enhance_rgba_from_path_with_tile(rgba, width, height, model_path, snap_extremes, None)
+    }
+
+    /// Runs a local image-to-image ONNX model with optional explicit `(tile_size, overlap)` override.
+    pub fn enhance_rgba_from_path_with_tile(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        model_path: &Path,
+        snap_extremes: bool,
+        tile_override: Option<(u32, u32)>,
+    ) -> Result<EnhancedImage, EnhanceError> {
         if !model_path.is_file() {
             return Err(EnhanceError::ModelMissing(model_path.to_path_buf()));
         }
         #[cfg(feature = "onnx")]
         {
-            return run_onnx_sr(rgba, width, height, model_path, &self.models_dir, snap_extremes);
+            return run_onnx_sr(
+                rgba,
+                width,
+                height,
+                model_path,
+                &self.models_dir,
+                snap_extremes,
+                tile_override,
+            );
         }
         #[cfg(not(feature = "onnx"))]
         {
-            let _ = (rgba, width, height, snap_extremes);
+            let _ = (rgba, width, height, snap_extremes, tile_override);
             Err(EnhanceError::RuntimeUnavailable(
                 "Fitur AI (ONNX) belum diaktifkan pada build ini. Aktifkan feature `onnx` pada crate `enhance`.",
             ))
@@ -356,6 +437,7 @@ struct CachedSession {
     backend: &'static str,
     input_fp16: bool,
     sr_scale: Option<u32>,
+    file_bytes: u64,
 }
 
 #[cfg(feature = "onnx")]
@@ -428,6 +510,7 @@ fn inspect_input_fp16(session: &ort::session::Session) -> bool {
 fn build_session(model_path: &Path, models_dir: &Path) -> Result<CachedSession, EnhanceError> {
     use ort::{ep, session::Session};
 
+    let file_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
     let env = ort_env(models_dir)?;
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
@@ -444,6 +527,7 @@ fn build_session(model_path: &Path, models_dir: &Path) -> Result<CachedSession, 
                         backend: "onnx-directml",
                         input_fp16,
                         sr_scale: None,
+                        file_bytes,
                     });
                 }
             }
@@ -462,25 +546,64 @@ fn build_session(model_path: &Path, models_dir: &Path) -> Result<CachedSession, 
         backend: "onnx-cpu",
         input_fp16,
         sr_scale: None,
+        file_bytes,
     })
 }
 
 #[cfg(feature = "onnx")]
-fn with_session<T>(
+fn session_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CachedSession>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static SESSIONS: OnceLock<Mutex<HashMap<PathBuf, CachedSession>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(feature = "onnx")]
+pub(crate) fn release_session(model_path: &Path) {
+    if let Ok(mut guard) = session_cache().lock() {
+        guard.remove(model_path);
+    }
+}
+
+#[cfg(not(feature = "onnx"))]
+pub(crate) fn release_session(_model_path: &Path) {}
+
+#[cfg(feature = "onnx")]
+pub(crate) fn release_heavy_cached_sessions(min_file_bytes: u64) {
+    if let Ok(mut guard) = session_cache().lock() {
+        guard.retain(|_, s| s.file_bytes < min_file_bytes);
+    }
+}
+
+#[cfg(not(feature = "onnx"))]
+pub(crate) fn release_heavy_cached_sessions(_min_file_bytes: u64) {}
+
+#[cfg(feature = "onnx")]
+pub(crate) fn clear_session_cache() {
+    if let Ok(mut guard) = session_cache().lock() {
+        guard.clear();
+    }
+}
+
+#[cfg(not(feature = "onnx"))]
+pub(crate) fn clear_session_cache() {}
+
+#[cfg(feature = "onnx")]
+pub(crate) fn with_session<T>(
     model_path: &Path,
     models_dir: &Path,
     f: impl FnOnce(&mut CachedSession) -> Result<T, EnhanceError>,
 ) -> Result<T, EnhanceError> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    type Cache = HashMap<PathBuf, CachedSession>;
-    static SESSIONS: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let cache = SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache
+    const HEAVY_BYTES: u64 = 40 * 1024 * 1024;
+    let incoming_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    let mut guard = session_cache()
         .lock()
         .map_err(|_| EnhanceError::Inference("Session cache terkunci.".into()))?;
     if !guard.contains_key(model_path) {
+        // Evict other heavy sessions before loading another heavy model so RAM never stacks.
+        if incoming_bytes >= HEAVY_BYTES {
+            guard.retain(|p, s| p == model_path || s.file_bytes < HEAVY_BYTES);
+        }
         let built = build_session(model_path, models_dir)?;
         guard.insert(model_path.to_path_buf(), built);
     }
@@ -489,7 +612,7 @@ fn with_session<T>(
 }
 
 #[cfg(feature = "onnx")]
-fn run_chw_tensor(
+pub(crate) fn run_chw_tensor(
     entry: &mut CachedSession,
     h: usize,
     w: usize,
@@ -571,8 +694,18 @@ fn run_onnx_sr(
     model_path: &Path,
     models_dir: &Path,
     snap_extremes: bool,
+    tile_override: Option<(u32, u32)>,
 ) -> Result<EnhancedImage, EnhanceError> {
-    let (rgb, alpha) = composite_rgba_over_white(rgba);
+    let has_alpha = rgba.chunks_exact(4).any(|px| px[3] < 255);
+    let (rgb, alpha) = if has_alpha {
+        // Color-bleed opaque RGB outward into transparent pixels BEFORE upscale
+        // so convolution kernels never pull white/dark background fringes inward.
+        let mut bled = rgba.to_vec();
+        bleed_transparent_rgb_rgba(&mut bled, width, height, 16, 12);
+        split_rgba(&bled)
+    } else {
+        composite_rgba_over_white(rgba)
+    };
     let model_name = model_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -581,14 +714,14 @@ fn run_onnx_sr(
 
     let (mut out_rgb, out_w, out_h, backend, scale) = with_session(model_path, models_dir, |entry| {
         let scale = detect_sr_scale(entry, model_path)?;
-        let (tile_size, overlap) = match scale {
+        let (tile_size, overlap) = tile_override.unwrap_or(match scale {
             1 => (512u32, 32u32),
-            2 => (384u32, 24u32),
+            2 => (256u32, 24u32),
             _ => (256u32, 16u32),
-        };
+        });
         let cfg = TileConfig {
-            tile_size,
-            overlap,
+            tile_size: tile_size.clamp(64, 512),
+            overlap: overlap.clamp(8, 64),
             scale,
         };
         let backend = entry.backend;
@@ -627,7 +760,7 @@ fn run_onnx_sr(
         snap_extremes_rgb(&mut out_rgb);
     }
 
-    let out_alpha = if alpha.iter().any(|&a| a < 255) {
+    let out_alpha = if has_alpha {
         if out_w == width && out_h == height {
             Some(alpha)
         } else {
@@ -642,8 +775,20 @@ fn run_onnx_sr(
         None
     };
 
+    let mut out_rgba = join_rgba(&out_rgb, out_alpha.as_deref());
+    if has_alpha && scale >= 2 {
+        // Harden only the upscaled alpha channel after supersampling to remove semi-transparent blur.
+        harden_alpha_channel_rgba(
+            &mut out_rgba,
+            out_w,
+            out_h,
+            SmoothKind::Gaussian(1.2),
+            ThresholdMethod::Otsu,
+        );
+    }
+
     Ok(EnhancedImage {
-        rgba: join_rgba(&out_rgb, out_alpha.as_deref()),
+        rgba: out_rgba,
         width: out_w,
         height: out_h,
         backend,
