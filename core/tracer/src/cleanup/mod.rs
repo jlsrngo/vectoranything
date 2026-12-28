@@ -3,6 +3,7 @@
 
 mod color_math;
 mod dehalo;
+mod gray_halo;
 mod hatch_restore;
 mod ink_gaps;
 mod ink_merge;
@@ -13,6 +14,9 @@ mod smooth_walls;
 mod stray_islands;
 
 pub(crate) use dehalo::{dehalo_against_original, dehalo_structural};
+pub use gray_halo::{
+    clean_ink_white_gray_halos_rgba, is_gray_halo_color, should_drop_gray_halo_path,
+};
 pub use hatch_restore::{HatchRestoreReport, HatchStroke, restore_comic_hatching_rgba};
 pub(crate) use ink_gaps::{close_ink_gaps_mask, close_small_ink_breaks_rgba};
 pub(crate) use ink_merge::{merge_dirty_ink_and_twin_swatches, surviving_swatches};

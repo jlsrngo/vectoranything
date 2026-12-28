@@ -12,7 +12,10 @@ mod svg;
 mod text_curves;
 mod vlm_client;
 
-pub use cleanup::{HatchRestoreReport, HatchStroke, restore_comic_hatching_rgba};
+pub use cleanup::{
+    HatchRestoreReport, HatchStroke, clean_ink_white_gray_halos_rgba, is_gray_halo_color,
+    restore_comic_hatching_rgba, should_drop_gray_halo_path,
+};
 pub use clipen_autofit::{autofit_clipen_colors, eval_clipen_with_autofit};
 pub use clipen_bridge::{
     CLIPEN_PIPE_GBNF, ClipenEvalResult, eval_clipen_dsl, find_clipen_binary,
