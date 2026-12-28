@@ -1,21 +1,23 @@
 #[cfg(feature = "engine")]
 pub use tracer::{
-    ColorMerge, FontStyleHint, LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode,
-    OcrTextElement, PaletteSwatch, Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode,
-    append_text_curves_to_svg, append_text_elements_to_svg, dehalo_before_trace,
-    discover_local_fonts, format_hex, match_and_outline_text, match_and_outline_text_with_mode,
-    nearest_svg_fill_hex, paint_and_weld_at, parse_hex, pick_color_at, sample_ocr_box_colors,
-    target_dimensions,
+    ClipenPipelineOutput, ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint,
+    LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch,
+    Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
+    append_text_elements_to_svg, dehalo_before_trace, discover_local_fonts, find_clipen_binary,
+    format_hex, match_and_outline_text, match_and_outline_text_with_mode, nearest_svg_fill_hex,
+    paint_and_weld_at, parse_hex, pick_color_at, probe_vlm_endpoint, run_clipen_vlm_pipeline,
+    sample_ocr_box_colors, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
 pub use stub_types::{
-    ColorMerge, FontStyleHint, LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode,
-    OcrTextElement, PaletteSwatch, Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode,
-    append_text_curves_to_svg, append_text_elements_to_svg, dehalo_before_trace,
-    discover_local_fonts, format_hex, match_and_outline_text, match_and_outline_text_with_mode,
-    nearest_svg_fill_hex, paint_and_weld_at, parse_hex, pick_color_at, sample_ocr_box_colors,
-    target_dimensions,
+    ClipenPipelineOutput, ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint,
+    LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch,
+    Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
+    append_text_elements_to_svg, dehalo_before_trace, discover_local_fonts, find_clipen_binary,
+    format_hex, match_and_outline_text, match_and_outline_text_with_mode, nearest_svg_fill_hex,
+    paint_and_weld_at, parse_hex, pick_color_at, probe_vlm_endpoint, run_clipen_vlm_pipeline,
+    sample_ocr_box_colors, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
@@ -380,6 +382,58 @@ mod stub_types {
         _preferred_families: &[String],
     ) -> Option<MatchedCurveText> {
         None
+    }
+
+    pub const DEFAULT_CLIPEN_VLM_URL: &str = "http://127.0.0.1:8080/v1/chat/completions";
+
+    #[derive(Debug, Clone)]
+    pub struct ClipenVlmConfig {
+        pub endpoint_url: String,
+        pub model_name: String,
+        pub clipen_bin: Option<std::path::PathBuf>,
+        pub isolate_foreground: bool,
+        pub enforce_gbnf_grammar: bool,
+        pub max_tokens: u32,
+        pub timeout_secs: u64,
+    }
+
+    impl Default for ClipenVlmConfig {
+        fn default() -> Self {
+            Self {
+                endpoint_url: DEFAULT_CLIPEN_VLM_URL.to_string(),
+                model_name: "qwen3-vl-2b-clipen".to_string(),
+                clipen_bin: None,
+                isolate_foreground: true,
+                enforce_gbnf_grammar: true,
+                max_tokens: 640,
+                timeout_secs: 120,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct ClipenPipelineOutput {
+        pub trace: TraceOutput,
+        pub dsl_code: String,
+        pub lint_summary: String,
+    }
+
+    pub fn find_clipen_binary(_extra_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    pub fn probe_vlm_endpoint(_endpoint_url: &str, _timeout_ms: u64) -> bool {
+        false
+    }
+
+    pub fn run_clipen_vlm_pipeline(
+        _rgba: &[u8],
+        _width: u32,
+        _height: u32,
+        _cfg: &ClipenVlmConfig,
+        _extra_bin_dir: Option<&std::path::Path>,
+    ) -> Result<ClipenPipelineOutput, String> {
+        Err("Engine Clipen tidak aktif pada build `--no-default-features`.".to_string())
     }
 }
 
