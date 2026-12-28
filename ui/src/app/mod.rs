@@ -95,6 +95,7 @@ pub struct VectorAnythingApp {
     threshold_slider: Entity<SliderState>,
     detail_slider: Entity<SliderState>,
     smooth_slider: Entity<SliderState>,
+    rapikan_slider: Entity<SliderState>,
     tol_slider: Entity<SliderState>,
     pending_slider_sync: bool,
     _subscriptions: Vec<Subscription>,
@@ -137,6 +138,13 @@ impl VectorAnythingApp {
                 .step(1.0)
                 .default_value(initial.smoothing as f32)
         });
+        let rapikan_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(initial.rapikan as f32)
+        });
         let tol_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -159,6 +167,12 @@ impl VectorAnythingApp {
             window,
             cx,
             SliderField::Smoothing,
+        ));
+        subs.push(bind_slider(
+            &rapikan_slider,
+            window,
+            cx,
+            SliderField::Rapikan,
         ));
         subs.push(bind_slider(&tol_slider, window, cx, SliderField::Tol));
 
@@ -227,6 +241,7 @@ impl VectorAnythingApp {
             threshold_slider,
             detail_slider,
             smooth_slider,
+            rapikan_slider,
             tol_slider,
             pending_slider_sync: false,
             _subscriptions: subs,

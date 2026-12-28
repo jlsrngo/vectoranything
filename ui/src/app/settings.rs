@@ -26,6 +26,9 @@ impl VectorAnythingApp {
         self.smooth_slider.update(cx, |st, cx| {
             st.set_value(SliderValue::Single(s.smoothing as f32), window, cx);
         });
+        self.rapikan_slider.update(cx, |st, cx| {
+            st.set_value(SliderValue::Single(s.rapikan as f32), window, cx);
+        });
         self.tol_slider.update(cx, |st, cx| {
             st.set_value(SliderValue::Single(s.tol as f32), window, cx);
         });
@@ -209,6 +212,7 @@ impl VectorAnythingApp {
             SliderField::Threshold => self.settings.threshold = v.clamp(15, 85),
             SliderField::Detail => self.settings.detail = v.clamp(10, 100),
             SliderField::Smoothing => self.settings.smoothing = v.clamp(0, 100),
+            SliderField::Rapikan => self.settings.rapikan = v.clamp(0, 100),
             SliderField::Tol => self.settings.tol = v.clamp(0, 100),
         }
         self.preset = None;

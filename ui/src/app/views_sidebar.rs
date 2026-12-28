@@ -315,6 +315,12 @@ impl VectorAnythingApp {
                                 s.smoothing.to_string(),
                                 &self.smooth_slider,
                             ))
+                            // Rapikan slider (0-100: whole-shape recognition & contour cleanup)
+                            .child(slider_field(
+                                "Rapikan bentuk",
+                                s.rapikan.to_string(),
+                                &self.rapikan_slider,
+                            ))
                             // Gradient detection toggle (Color & Grayscale)
                             .when(!is_bw, |d| {
                                 d.child(
