@@ -196,6 +196,7 @@ impl VectorAnythingApp {
                                             Preset::Photo => AssetIcon::Camera,
                                             Preset::Lineart => AssetIcon::PenTool,
                                             Preset::Stiker => AssetIcon::Sticker,
+                                            Preset::SablonGrunge => AssetIcon::Sparkles,
                                         };
                                         div()
                                             .id(ElementId::Name(format!("preset-{}", p.label()).into()))

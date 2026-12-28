@@ -225,6 +225,8 @@ pub(super) fn apply_ai_enhance(
         h = res.height;
     }
 
+    enhancer.release_heavy_sessions();
+
     let info = if active_parts.is_empty() {
         None
     } else {
@@ -320,10 +322,17 @@ pub(super) fn apply_ocr_to_svg(
     };
     let good_lines: Vec<_> = lines
         .into_iter()
-        .filter(|l| l.det_score >= 0.70 && l.rec_confidence >= 0.80 && l.text.chars().count() >= 2)
+        .filter(|l| {
+            let crop = crop_rgba_bbox(src_rgba, width, height, l.bbox);
+            enhance::check_ocr_replacement_gate(l, &crop, l.bbox.width, l.bbox.height).is_ok()
+        })
         .collect();
     if good_lines.is_empty() {
-        return (svg, Some("OCR: tidak ada teks Latin keyakinan tinggi (pakai trace piksel)".to_string()));
+        enhancer.release_heavy_sessions();
+        return (
+            svg,
+            Some("OCR: dilewati gate (keyakinan/rotasi/script/3D-outline) → pakai trace piksel".to_string()),
+        );
     }
 
     if output_mode == OcrOutputMode::Curve {

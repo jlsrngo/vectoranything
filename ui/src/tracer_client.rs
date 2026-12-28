@@ -70,6 +70,7 @@ mod stub_types {
         Photo,
         Lineart,
         Stiker,
+        SablonGrunge,
     }
 
     impl Preset {
@@ -79,6 +80,7 @@ mod stub_types {
             Preset::Photo,
             Preset::Lineart,
             Preset::Stiker,
+            Preset::SablonGrunge,
         ];
 
         pub fn label(self) -> &'static str {
@@ -88,6 +90,7 @@ mod stub_types {
                 Preset::Photo => "Foto",
                 Preset::Lineart => "Line art",
                 Preset::Stiker => "Stiker",
+                Preset::SablonGrunge => "Sablon / Grunge",
             }
         }
 
@@ -150,6 +153,18 @@ mod stub_types {
                     remove_bg: true,
                     tol: 38,
                     gradients: true,
+                    centerline: false,
+                    color_merge: ColorMerge::Maksimal,
+                },
+                Preset::SablonGrunge => TraceSettings {
+                    mode: UiMode::Color,
+                    colors: 6,
+                    detail: 70,
+                    smoothing: 52,
+                    threshold: 55,
+                    remove_bg: true,
+                    tol: 40,
+                    gradients: false,
                     centerline: false,
                     color_merge: ColorMerge::Maksimal,
                 },
