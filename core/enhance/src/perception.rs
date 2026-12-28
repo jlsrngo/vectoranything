@@ -671,6 +671,48 @@ fn run_object_seg_onnx(
 
     let candidates = {
         let res = crate::with_session(dec_path, models_dir, |entry| {
+            use ort::value::{TensorElementType, ValueType};
+
+            // Inspect decoder input signature dynamically so both EdgeSAM and SAM2 work.
+            let mut emb_name = "image_embeddings".to_string();
+            let mut pts_name = "point_coords".to_string();
+            let mut lbl_name = "point_labels".to_string();
+            let mut lbl_is_i64 = false;
+            let mut has_mask_input = false;
+            let mut mask_inp_name = "mask_input".to_string();
+            let mut has_has_mask = false;
+            let mut has_mask_name = "has_mask_input".to_string();
+            let mut has_orig_sz = false;
+            let mut orig_sz_name = "orig_im_size".to_string();
+            let mut orig_sz_is_i64 = false;
+
+            for inp in entry.session.inputs() {
+                let name = inp.name();
+                let low = name.to_ascii_lowercase();
+                let is_i64 = matches!(
+                    inp.dtype(),
+                    ValueType::Tensor { ty: TensorElementType::Int64, .. }
+                );
+                if low.contains("emb") {
+                    emb_name = name.to_string();
+                } else if low.contains("coord") || low.contains("point") && !low.contains("label") {
+                    pts_name = name.to_string();
+                } else if low.contains("label") {
+                    lbl_name = name.to_string();
+                    lbl_is_i64 = is_i64;
+                } else if low == "mask_input" || (low.contains("mask") && low.contains("input") && !low.contains("has")) {
+                    has_mask_input = true;
+                    mask_inp_name = name.to_string();
+                } else if low.contains("has_mask") {
+                    has_has_mask = true;
+                    has_mask_name = name.to_string();
+                } else if low.contains("orig") && low.contains("size") {
+                    has_orig_sz = true;
+                    orig_sz_name = name.to_string();
+                    orig_sz_is_i64 = is_i64;
+                }
+            }
+
             let mut found = Vec::new();
             for gy in 0..grid_side {
                 for gx in 0..grid_side {
@@ -687,27 +729,85 @@ fn run_object_seg_onnx(
                     }
 
                     let pt_coords = vec![fx * SAM_SZ as f32, fy * SAM_SZ as f32];
-                    let pt_labels = vec![1.0f32];
-                    let t_emb = Tensor::from_array((emb_arr, emb_data.clone()))
-                        .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-                    let t_pts = Tensor::from_array(([1usize, 1, 2], pt_coords))
-                        .map_err(|e| EnhanceError::Inference(e.to_string()))?;
-                    let t_lbl = Tensor::from_array(([1usize, 1], pt_labels))
-                        .map_err(|e| EnhanceError::Inference(e.to_string()))?;
+                    let mut named_inputs: Vec<(String, ort::value::DynValue)> = Vec::with_capacity(6);
+                    named_inputs.push((
+                        emb_name.clone(),
+                        Tensor::from_array((emb_arr, emb_data.clone()))
+                            .map_err(|e| EnhanceError::Inference(e.to_string()))?
+                            .into_dyn(),
+                    ));
+                    named_inputs.push((
+                        pts_name.clone(),
+                        Tensor::from_array(([1usize, 1, 2], pt_coords))
+                            .map_err(|e| EnhanceError::Inference(e.to_string()))?
+                            .into_dyn(),
+                    ));
+                    if lbl_is_i64 {
+                        named_inputs.push((
+                            lbl_name.clone(),
+                            Tensor::from_array(([1usize, 1], vec![1i64]))
+                                .map_err(|e| EnhanceError::Inference(e.to_string()))?
+                                .into_dyn(),
+                        ));
+                    } else {
+                        named_inputs.push((
+                            lbl_name.clone(),
+                            Tensor::from_array(([1usize, 1], vec![1.0f32]))
+                                .map_err(|e| EnhanceError::Inference(e.to_string()))?
+                                .into_dyn(),
+                        ));
+                    }
+                    if has_mask_input {
+                        named_inputs.push((
+                            mask_inp_name.clone(),
+                            Tensor::from_array(([1usize, 1, 256, 256], vec![0.0f32; 256 * 256]))
+                                .map_err(|e| EnhanceError::Inference(e.to_string()))?
+                                .into_dyn(),
+                        ));
+                    }
+                    if has_has_mask {
+                        named_inputs.push((
+                            has_mask_name.clone(),
+                            Tensor::from_array(([1usize], vec![0.0f32]))
+                                .map_err(|e| EnhanceError::Inference(e.to_string()))?
+                                .into_dyn(),
+                        ));
+                    }
+                    if has_orig_sz {
+                        if orig_sz_is_i64 {
+                            named_inputs.push((
+                                orig_sz_name.clone(),
+                                Tensor::from_array(([2usize], vec![height as i64, width as i64]))
+                                    .map_err(|e| EnhanceError::Inference(e.to_string()))?
+                                    .into_dyn(),
+                            ));
+                        } else {
+                            named_inputs.push((
+                                orig_sz_name.clone(),
+                                Tensor::from_array(([2usize], vec![height as f32, width as f32]))
+                                    .map_err(|e| EnhanceError::Inference(e.to_string()))?
+                                    .into_dyn(),
+                            ));
+                        }
+                    }
 
                     let outs = entry
                         .session
-                        .run(ort::inputs![
-                            "image_embeddings" => t_emb,
-                            "point_coords" => t_pts,
-                            "point_labels" => t_lbl
-                        ])
+                        .run(named_inputs)
                         .map_err(|e| EnhanceError::Inference(e.to_string()))?;
                     if outs.len() < 2 {
                         continue;
                     }
-                    let (_, scores) = extract_tensor_f32(&outs[0])?;
-                    let (mshape, mdata) = extract_tensor_f32(&outs[1])?;
+                    // Identify score tensor (rank <= 3) and mask tensor (rank == 4) dynamically.
+                    let (s0, d0) = extract_tensor_f32(&outs[0])?;
+                    let (s1, d1) = extract_tensor_f32(&outs[1])?;
+                    let (scores, mshape, mdata) = if s0.len() == 4 && s1.len() <= 3 {
+                        (d1, s0, d0)
+                    } else if s1.len() == 4 && s0.len() <= 3 {
+                        (d0, s1, d1)
+                    } else {
+                        continue;
+                    };
                     if scores.is_empty() || mshape.len() < 4 {
                         continue;
                     }
