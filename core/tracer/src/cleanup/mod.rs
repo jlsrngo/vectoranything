@@ -8,10 +8,12 @@ mod hatch_restore;
 mod ink_gaps;
 mod ink_merge;
 mod neutral_aa;
+mod pathref_gate;
 mod region_palette;
 mod slivers;
 mod smooth_walls;
 mod stray_islands;
+mod svg_post;
 
 pub(crate) use dehalo::{dehalo_against_original, dehalo_structural};
 pub use gray_halo::{
@@ -21,7 +23,12 @@ pub use hatch_restore::{HatchRestoreReport, HatchStroke, restore_comic_hatching_
 pub(crate) use ink_gaps::{close_ink_gaps_mask, close_small_ink_breaks_rgba};
 pub(crate) use ink_merge::{merge_dirty_ink_and_twin_swatches, surviving_swatches};
 pub(crate) use neutral_aa::guard_neutral_ink_white_aa;
+pub use pathref_gate::{
+    RefinerWindow, rdp_simplify, select_jaggy_refiner_windows,
+    select_jaggy_refiner_windows_unlocked,
+};
 pub(crate) use region_palette::{consolidate_quantized_by_dark_walls, consolidate_region_palettes};
 pub(crate) use slivers::{absorb_slivers_and_false_hues, apply_cleaned_labels};
 pub(crate) use smooth_walls::smooth_region_labels_inside_walls;
 pub(crate) use stray_islands::absorb_stray_islands_in_ink_regions;
+pub use svg_post::{SvgPostConfig, SvgPostStats, inspect_svg_stats, optimize_svg_geometry_and_colors};

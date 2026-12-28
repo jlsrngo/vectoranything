@@ -13,8 +13,11 @@ mod text_curves;
 mod vlm_client;
 
 pub use cleanup::{
-    HatchRestoreReport, HatchStroke, clean_ink_white_gray_halos_rgba, is_gray_halo_color,
-    restore_comic_hatching_rgba, should_drop_gray_halo_path,
+    HatchRestoreReport, HatchStroke, RefinerWindow, SvgPostConfig, SvgPostStats,
+    clean_ink_white_gray_halos_rgba, inspect_svg_stats, is_gray_halo_color,
+    optimize_svg_geometry_and_colors, rdp_simplify, restore_comic_hatching_rgba,
+    select_jaggy_refiner_windows, select_jaggy_refiner_windows_unlocked,
+    should_drop_gray_halo_path,
 };
 pub use clipen_autofit::{autofit_clipen_colors, eval_clipen_with_autofit};
 pub use clipen_bridge::{
@@ -99,6 +102,7 @@ pub enum Preset {
     Photo,
     Lineart,
     Stiker,
+    SablonGrunge,
 }
 
 impl Preset {
@@ -108,6 +112,7 @@ impl Preset {
         Preset::Photo,
         Preset::Lineart,
         Preset::Stiker,
+        Preset::SablonGrunge,
     ];
 
     pub fn label(self) -> &'static str {
@@ -117,6 +122,7 @@ impl Preset {
             Preset::Photo => "Foto",
             Preset::Lineart => "Line art",
             Preset::Stiker => "Stiker",
+            Preset::SablonGrunge => "Sablon / Grunge",
         }
     }
 
@@ -182,6 +188,118 @@ impl Preset {
                 centerline: false,
                 color_merge: ColorMerge::Maksimal,
             },
+            Preset::SablonGrunge => TraceSettings {
+                mode: UiMode::Color,
+                colors: 6,
+                detail: 70,
+                smoothing: 52,
+                threshold: 55,
+                remove_bg: true,
+                tol: 40,
+                gradients: false,
+                centerline: false,
+                color_merge: ColorMerge::Maksimal,
+            },
+        }
+    }
+
+    /// Returns the recommended advanced pipeline options matching this preset.
+    pub fn options(self) -> TraceOptions {
+        match self {
+            Preset::Lineart => TraceOptions {
+                hierarchy: HierarchyMode::Stacked,
+                curve_mode: CurveMode::Lineart,
+                clustering: ClusteringMode::ColorCluster,
+                watershed_detail: 50,
+                filter_speckle: 8,
+                simplify: 1.2,
+                optimize: 2,
+                palette: None,
+            },
+            Preset::Logo => TraceOptions {
+                hierarchy: HierarchyMode::Stacked,
+                curve_mode: CurveMode::Spline,
+                clustering: ClusteringMode::ColorCluster,
+                watershed_detail: 40,
+                filter_speckle: 12,
+                simplify: 1.4,
+                optimize: 2,
+                palette: None,
+            },
+            Preset::Ilustrasi => TraceOptions {
+                hierarchy: HierarchyMode::Stacked,
+                curve_mode: CurveMode::Spline,
+                clustering: ClusteringMode::Watershed,
+                watershed_detail: 60,
+                filter_speckle: 10,
+                simplify: 1.2,
+                optimize: 2,
+                palette: None,
+            },
+            Preset::SablonGrunge => TraceOptions {
+                hierarchy: HierarchyMode::Stacked,
+                curve_mode: CurveMode::Polygon,
+                clustering: ClusteringMode::ColorCluster,
+                watershed_detail: 35,
+                filter_speckle: 28,
+                simplify: 1.9,
+                optimize: 2,
+                palette: None,
+            },
+            Preset::Photo | Preset::Stiker => TraceOptions::default(),
+        }
+    }
+}
+
+/// Layer stacking strategy (`stacked` is default; `cutout` is for vinyl/plotter cutting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HierarchyMode {
+    #[default]
+    Stacked,
+    Cutout,
+}
+
+/// Curve fitting style aligned across presets (`spline`, `polygon`, `lineart`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CurveMode {
+    #[default]
+    Spline,
+    Polygon,
+    Lineart,
+}
+
+/// Region segmentation strategy (`color-cluster` or `watershed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClusteringMode {
+    #[default]
+    ColorCluster,
+    Watershed,
+}
+
+/// Extended tracing options mapped cleanly onto `core/trace::TraceParams`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceOptions {
+    pub hierarchy: HierarchyMode,
+    pub curve_mode: CurveMode,
+    pub clustering: ClusteringMode,
+    pub watershed_detail: u8,
+    pub filter_speckle: u32,
+    pub simplify: f32,
+    pub optimize: u8,
+    pub palette: Option<Vec<[u8; 3]>>,
+}
+
+impl Default for TraceOptions {
+    fn default() -> Self {
+        Self {
+            hierarchy: HierarchyMode::Stacked,
+            curve_mode: CurveMode::Spline,
+            clustering: ClusteringMode::ColorCluster,
+            watershed_detail: 50,
+            filter_speckle: 12,
+            simplify: 1.4,
+            optimize: 2,
+            palette: None,
         }
     }
 }
@@ -294,25 +412,42 @@ pub fn target_dimensions(nw: u32, nh: u32, detail: u32) -> (u32, u32) {
     (w, h)
 }
 
-/// Maps UI settings to `trace::TraceParams`.
+/// Maps UI settings to `trace::TraceParams` using default stacked options.
 pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TraceParams {
+    to_trace_params_with_options(settings, try_logo_mode, &TraceOptions::default())
+}
+
+/// Maps UI settings + explicit [`TraceOptions`] (`stacked`/`cutout`, `spline`/`polygon`/`lineart`,
+/// `color-cluster`/`watershed`, `filter_speckle`, `simplify`, `optimize`, fixed `palette`)
+/// onto `core/trace::TraceParams`.
+pub fn to_trace_params_with_options(
+    settings: TraceSettings,
+    try_logo_mode: bool,
+    opts: &TraceOptions,
+) -> TraceParams {
     let s = settings.clamped();
     let detail = s.detail as f64;
     let smoothing = s.smoothing as f64;
+    let simplify = opts.simplify.clamp(0.5, 4.0) as f64;
 
-    // B&W line art needs tighter path fidelity, lower noise cutoff, and sharper corners
+    // B&W / line art needs tighter path fidelity, lower noise cutoff, and sharper corners
     // so fine details (pine needles, holly tips, tiny floral cutouts) don't merge or vanish.
-    let (paths, corners, noise) = if s.mode == UiMode::Bw {
-        let p = (58.0 + detail * 0.34 - smoothing * 0.14).clamp(35.0, 94.0);
+    let (mut paths, mut corners, base_noise) = if s.mode == UiMode::Bw || opts.curve_mode == CurveMode::Lineart {
+        let p = (58.0 + detail * 0.34 - smoothing * 0.14 - (simplify - 1.2) * 8.0).clamp(35.0, 94.0);
         let c = (92.0 - smoothing * 0.45).clamp(35.0, 96.0);
         let n = (8.0 - (detail - 10.0) * 0.08).round().clamp(1.0, 10.0) as u32;
         (p, c, n)
     } else {
-        let p = (34.0 + detail * 0.50 - smoothing * 0.14).clamp(15.0, 92.0);
+        let p = (34.0 + detail * 0.50 - smoothing * 0.14 - (simplify - 1.4) * 10.0).clamp(15.0, 92.0);
         let c = (88.0 - smoothing * 0.52).clamp(25.0, 92.0);
         let n = (22.0 - (detail - 10.0) * 0.20).round().clamp(2.0, 26.0) as u32;
         (p, c, n)
     };
+    if opts.curve_mode == CurveMode::Polygon {
+        corners = corners.max(82.0);
+        paths = paths.min(72.0);
+    }
+    let noise = opts.filter_speckle.max(base_noise);
     let threshold = ((s.threshold as f64 / 100.0) * 255.0).round().clamp(1.0, 254.0) as u8;
 
     let mode = match s.mode {
@@ -326,34 +461,49 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
     // both outer white AND inner white cutouts (letters, stars) as true transparent holes.
     let drop_white = s.remove_bg && (s.mode == UiMode::Bw || try_logo_mode);
     let use_strokes = s.centerline && s.mode == UiMode::Bw;
-    // Respect exact color slider with Palette::Limited up to 48 colors (keeps settled_wide AA
-    // unmixing active up to 32 colors instead of exploding to 130+ noisy colors).
-    let palette = if s.mode == UiMode::Color && s.colors >= 49 {
-        Palette::FullTone
+    let color_detail = match opts.clustering {
+        ClusteringMode::Watershed => (opts.watershed_detail as f64 * 0.7 + detail * 0.3).clamp(20.0, 95.0),
+        ClusteringMode::ColorCluster => (detail * 0.9 + 10.0).clamp(20.0, 95.0),
+    };
+
+    let (palette, colors, swatches) = if let Some(ref fixed) = opts.palette {
+        if fixed.len() >= 2 && s.mode == UiMode::Color {
+            (Palette::DocumentLibrary, fixed.len().min(64) as u32, fixed.clone())
+        } else if s.mode == UiMode::Color && s.colors >= 49 {
+            (Palette::FullTone, s.colors, Vec::new())
+        } else {
+            (Palette::Limited, s.colors, Vec::new())
+        }
+    } else if s.mode == UiMode::Color && s.colors >= 49 {
+        (Palette::FullTone, s.colors, Vec::new())
     } else {
-        Palette::Limited
+        (Palette::Limited, s.colors, Vec::new())
+    };
+
+    let method = match opts.hierarchy {
+        HierarchyMode::Stacked if s.mode == UiMode::Color && !try_logo_mode => Method::Overlapping,
+        HierarchyMode::Cutout => Method::Abutting,
+        _ => Method::Abutting,
     };
 
     TraceParams {
         mode,
         threshold,
         palette,
-        colors: s.colors,
-        color_detail: (detail * 0.9 + 10.0).clamp(20.0, 95.0),
+        colors,
+        swatches,
+        color_detail,
         paths,
         corners,
         noise,
-        method: if s.mode == UiMode::Color && !try_logo_mode && s.colors >= 4 {
-            Method::Overlapping
-        } else {
-            Method::Abutting
-        },
+        method,
         ignore_white: drop_white,
         ignore_background: false,
-        snap_curves_to_lines: try_logo_mode
+        snap_curves_to_lines: opts.curve_mode == CurveMode::Polygon
+            || try_logo_mode
             || (s.mode == UiMode::Bw && s.smoothing < 45)
             || (s.mode == UiMode::Color && s.smoothing >= 20),
-        shapes: !use_strokes,
+        shapes: !use_strokes && opts.optimize >= 1,
         auto_grouping: true,
         gradients: s.gradients && s.mode != UiMode::Bw && !try_logo_mode,
         fills: true,
@@ -364,14 +514,26 @@ pub fn to_trace_params(settings: TraceSettings, try_logo_mode: bool) -> TracePar
     }
 }
 
-/// Traces RGBA8 pixels into pure SVG + metadata.
+/// Traces RGBA8 pixels into pure SVG + metadata using default stacked options.
 pub fn trace_rgba(
     rgba: &[u8],
     width: u32,
     height: u32,
     settings: TraceSettings,
 ) -> Result<TraceOutput, String> {
-    trace_rgba_inner(rgba, width, height, settings, false)
+    trace_rgba_inner(rgba, width, height, settings, &TraceOptions::default(), false)
+}
+
+/// Traces RGBA8 pixels using explicit [`TraceOptions`] (stacked/cutout, spline/polygon/lineart,
+/// watershed/color-cluster, filter_speckle, simplify, optimize, and optional fixed OKLab palette).
+pub fn trace_rgba_with_options(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    settings: TraceSettings,
+    opts: &TraceOptions,
+) -> Result<TraceOutput, String> {
+    trace_rgba_inner(rgba, width, height, settings, opts, false)
 }
 
 fn trace_rgba_inner(
@@ -379,6 +541,7 @@ fn trace_rgba_inner(
     width: u32,
     height: u32,
     settings: TraceSettings,
+    opts: &TraceOptions,
     skip_dark_wall_merge: bool,
 ) -> Result<TraceOutput, String> {
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
@@ -464,7 +627,7 @@ fn trace_rgba_inner(
     }
 
     let raster = Raster::new(width, height, data).map_err(format_trace_error)?;
-    let mut params = to_trace_params(eff, try_logo);
+    let mut params = to_trace_params_with_options(eff, try_logo, opts);
     if bg_removed_by_trace {
         params.ignore_white = true;
         params.ignore_background = true;
@@ -480,7 +643,7 @@ fn trace_rgba_inner(
         }
         Err(TraceError::NotFlat { .. }) if try_logo => {
             // Fall back to Color mode with outer white background removal if near-white border.
-            let mut fallback = to_trace_params(eff, false);
+            let mut fallback = to_trace_params_with_options(eff, false, opts);
             if bg_removed_by_logo {
                 fallback.ignore_white = true;
                 fallback.ignore_background = true;
@@ -581,7 +744,7 @@ pub fn trace_separated_layers(
         flat_settings.colors,
     );
 
-    let flat_out = trace_rgba_inner(&flat_clean, width, height, flat_settings, true)?;
+    let flat_out = trace_rgba_inner(&flat_clean, width, height, flat_settings, &TraceOptions::default(), true)?;
     let ink_out = trace_rgba(&ink_clean, width, height, ink_settings)?;
     Ok(combine_separated_svg(flat_out, ink_out, width, height))
 }
@@ -598,7 +761,7 @@ pub fn trace_raw_layers(
 ) -> Result<TraceOutput, String> {
     let s = settings.clamped();
     let Some(ink) = ink_rgba else {
-        return trace_rgba_inner(flat_rgba, width, height, s, true);
+        return trace_rgba_inner(flat_rgba, width, height, s, &TraceOptions::default(), true);
     };
     let flat_settings = TraceSettings {
         mode: UiMode::Color,
@@ -622,7 +785,7 @@ pub fn trace_raw_layers(
         centerline: false,
         ..s
     };
-    let flat_out = trace_rgba_inner(flat_rgba, width, height, flat_settings, true)?;
+    let flat_out = trace_rgba_inner(flat_rgba, width, height, flat_settings, &TraceOptions::default(), true)?;
     let ink_out = trace_rgba(ink, width, height, ink_settings)?;
     Ok(combine_separated_svg(flat_out, ink_out, width, height))
 }
