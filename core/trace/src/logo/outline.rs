@@ -1,5 +1,6 @@
 //! One outline: smooth, restore corners, snap to lines and arcs, fit Béziers, and verify.
 
+use super::antijag::antijag_fair;
 use super::bezier::{fit_cubics, tangent};
 use super::geom::{
     Cubic, all_within, arc_cubics, circle_fit, find_corners, finite, resample_closed, resample_open, sample_cubics, smooth_closed, smooth_open,
@@ -240,6 +241,9 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
 
 fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> {
     let (mut r, step) = resample_closed(p, st.step)?;
+    if st.snap || st.contour {
+        r = antijag_fair(&r, true, step, 2).0;
+    }
     let sg = st.sigma / step;
     let light = (0.18 / step).max(1.0);
     let s0 = smooth_closed(&r, light);
@@ -319,9 +323,14 @@ pub(crate) fn fit_outline(p: &[Point], st: &Style, stats: &mut Stats) -> Option<
     }
     let mut local = Stats::default();
     // The reference is the raw outline, densified so the check never depends on how sparse it is
-    // (and smoothed, for the contour of a smooth area).
-    let reference = resample_closed(p, st.check_step / 0.3)
-        .map_or_else(|| p.to_vec(), |(d, step)| if st.contour { smooth_closed(&d, st.sigma / step) } else { d });
+    // (and de-jagged / smoothed when Anti-Jag or contour smoothing is active).
+    let reference = resample_closed(p, st.check_step / 0.3).map_or_else(
+        || p.to_vec(),
+        |(d, step)| {
+            let base = if st.snap || st.contour { antijag_fair(&d, true, step, 3).0 } else { d };
+            if st.contour { smooth_closed(&base, st.sigma / step) } else { base }
+        },
+    );
     let checked = |st: &Style, local: &mut Stats| {
         styled_fit(p, st, local).filter(|s| sane(s)).filter(|s| {
             let samples = sample_cubics(s, st.check_step);

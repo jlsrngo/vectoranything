@@ -10,6 +10,7 @@
 //! white, so the logo reads the same on any background; with Ignore White they stay real holes.
 //! Flat-colour logos only: gradients and photos are refused ([`TraceError::NotFlat`](crate::TraceError)).
 
+mod antijag;
 mod bezier;
 mod field;
 mod geom;
