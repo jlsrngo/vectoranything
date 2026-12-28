@@ -14,6 +14,7 @@ mod bezier;
 mod field;
 mod geom;
 mod march;
+mod merge;
 mod outline;
 mod palette;
 mod pipeline;

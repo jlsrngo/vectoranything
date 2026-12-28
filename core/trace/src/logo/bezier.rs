@@ -23,7 +23,7 @@ fn chord(p: &[Point]) -> Vec<f64> {
     d
 }
 
-fn fit_one(p: &[Point], u: &[f64], t1: Vec2, t2: Vec2) -> Option<Cubic> {
+pub(super) fn fit_one(p: &[Point], u: &[f64], t1: Vec2, t2: Vec2) -> Option<Cubic> {
     let (p0, p3) = (*p.first()?, *p.last()?);
     let (mut c00, mut c01, mut c11, mut x0, mut x1) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for (q, &t) in p.iter().zip(u) {
@@ -47,7 +47,7 @@ fn fit_one(p: &[Point], u: &[f64], t1: Vec2, t2: Vec2) -> Option<Cubic> {
     Some([p0, p0 + t1 * al, p3 + t2 * ar, p3])
 }
 
-fn reparam(c: &Cubic, p: &[Point], u: &[f64]) -> Vec<f64> {
+pub(super) fn reparam(c: &Cubic, p: &[Point], u: &[f64]) -> Vec<f64> {
     p.iter()
         .zip(u)
         .map(|(q, &t)| {
@@ -89,7 +89,7 @@ fn rec(p: &[Point], t1: Vec2, t2: Vec2, tol: f64, depth: usize, out: &mut Vec<Cu
     }
     let mut u = chord(p);
     let Some(mut c) = fit_one(p, &u, t1, t2) else { return };
-    for _ in 0..4 {
+    for _ in 0..6 {
         let (e, _) = max_err(&c, p, &u);
         if e < tol {
             out.push(c);
