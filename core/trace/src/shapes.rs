@@ -59,6 +59,21 @@ fn tolerance_with_rapikan(size: f64, rapikan: f64) -> f64 {
     (frac * size).max(0.5)
 }
 
+/// Relaxed verification tolerance applied only after a high-confidence MLP proposal.
+pub(crate) struct Relax {
+    pub frac: f64,
+    pub min_px: f64,
+}
+
+fn traced_shape_class(shape: &TracedShape) -> u8 {
+    match *shape {
+        TracedShape::Ellipse { .. } => crate::shape_ai::CLASS_ELLIPSE,
+        TracedShape::Rectangle { radius, .. } if radius <= 0.0 => crate::shape_ai::CLASS_RECT,
+        TracedShape::Rectangle { .. } => crate::shape_ai::CLASS_ROUNDED_RECT,
+        TracedShape::Polygon { .. } => crate::shape_ai::CLASS_POLYGON,
+    }
+}
+
 /// The shape the closed outline `sp` is, if it is one (and at least 6 px across), using default
 /// legacy tolerance (`rapikan = 0`).
 #[allow(dead_code)]
@@ -66,9 +81,34 @@ pub(crate) fn recognise(sp: &SubPath, hard: bool) -> Option<TracedShape> {
     recognise_with_rapikan(sp, hard, 0.0)
 }
 
+/// Runs strict pure-logic shape recognition first; only when it returns `None` and
+/// `params.smart_shapes` is enabled does it ask the tiny MLP for a class proposal, then re-runs
+/// geometric verification with bounded tolerance and accepts only if the fitted class matches.
+pub(crate) fn recognise_smart(sp: &SubPath, hard: bool, params: &crate::TraceParams) -> Option<TracedShape> {
+    let strict = recognise_with_rapikan(sp, hard, params.rapikan);
+    if strict.is_some() || !params.smart_shapes {
+        return strict;
+    }
+    let feat = crate::shape_ai::features::outline_features(sp)?;
+    let (cls, prob) = crate::shape_ai::mlp::classify(&feat)?;
+    if cls == crate::shape_ai::CLASS_FREE || prob < crate::shape_ai::SMART_MIN_PROB {
+        return None;
+    }
+    let relax = Relax {
+        frac: crate::shape_ai::SMART_RELAX_FRAC,
+        min_px: crate::shape_ai::SMART_RELAX_MIN_PX,
+    };
+    let cand = recognise_inner(sp, hard, params.rapikan.max(50.0), Some(relax))?;
+    (traced_shape_class(&cand) == cls).then_some(cand)
+}
+
 /// The shape the closed outline `sp` is, if it is one (and at least 6 px across), with
 /// tolerance scaled smoothly by `rapikan` (`0.0..=100.0`, max ~1% of shape size).
 pub(crate) fn recognise_with_rapikan(sp: &SubPath, hard: bool, rapikan: f64) -> Option<TracedShape> {
+    recognise_inner(sp, hard, rapikan, None)
+}
+
+fn recognise_inner(sp: &SubPath, hard: bool, rapikan: f64, relax: Option<Relax>) -> Option<TracedShape> {
     if !sp.closed || sp.anchors.len() < 2 {
         return None;
     }
@@ -115,6 +155,11 @@ pub(crate) fn recognise_with_rapikan(sp: &SubPath, hard: bool, rapikan: f64) -> 
         (base_tol * if hard { 1.15 } else { 1.0 }).min((0.010 * size).max(0.75))
     } else {
         base_tol * if hard { 1.5 } else { 1.0 }
+    };
+    let tol = if let Some(r) = relax {
+        tol.max(r.frac * size).max(r.min_px)
+    } else {
+        tol
     };
     if size < 6.0 || !size.is_finite() {
         return None;

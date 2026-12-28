@@ -61,9 +61,28 @@ mod quantize;
 #[cfg(test)]
 mod rapikan_tests;
 mod seam;
+mod shape_ai;
 mod shapes;
 mod smooth;
 mod subpixel;
+
+#[doc(hidden)]
+pub mod shape_ai_dev {
+    pub use crate::shape_ai::features::{N_FEAT, outline_features};
+    pub use crate::shape_ai::mlp::model_available;
+    pub use crate::shape_ai::{
+        CLASS_ELLIPSE, CLASS_FREE, CLASS_POLYGON, CLASS_RECT, CLASS_ROUNDED_RECT, SMART_MIN_PROB,
+        SMART_RELAX_FRAC, SMART_RELAX_MIN_PX,
+    };
+
+    pub fn recognise_strict(sp: &geom::SubPath, hard: bool, rapikan: f64) -> Option<crate::TracedShape> {
+        crate::shapes::recognise_with_rapikan(sp, hard, rapikan)
+    }
+
+    pub fn recognise_smart(sp: &geom::SubPath, hard: bool, params: &crate::TraceParams) -> Option<crate::TracedShape> {
+        crate::shapes::recognise_smart(sp, hard, params)
+    }
+}
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
