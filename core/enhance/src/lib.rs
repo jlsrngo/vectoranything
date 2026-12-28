@@ -16,6 +16,7 @@ pub mod font_match;
 pub mod lineart;
 pub mod models;
 pub mod ocr_det;
+pub mod perception;
 pub mod preprocess;
 pub mod smart;
 pub mod storia_font;
@@ -38,6 +39,11 @@ pub use models::{
 pub use ocr_det::{
     OcrGateRejection, OcrLine, TextBbox, check_ocr_replacement_gate, crop_rgba_bbox, decode_ctc,
     detect_and_read_text, extract_text_boxes,
+};
+pub use perception::{
+    DeHalftoneResult, ObjectMaskPred, ObjectSegResult, RegionSegResult, blend_softmax_tile,
+    mask_iou, nms_object_masks, resolve_decoder_path, run_degrain_rgba, run_dehalftone_rgba,
+    run_object_seg_rgba, run_region_seg_rgba,
 };
 pub use preprocess::{
     SmoothKind, SolidCleanup, ThresholdMethod, bilateral_filter_rgba, bleed_transparent_rgb_rgba,
@@ -156,6 +162,47 @@ impl Enhancer {
     ) -> Result<EnhancedImage, EnhanceError> {
         let res = extract_lineart_rgba(self, rgba, width, height, kind);
         res
+    }
+
+    /// Runs 1× de-grain / paper-texture restoration (`ModelKind::DeGrain`).
+    pub fn degrain_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<EnhancedImage, EnhanceError> {
+        run_degrain_rgba(self, rgba, width, height)
+    }
+
+    /// Runs tiled 2-head `DeHalftone` (`clean_rgba` + `halftone_mask`).
+    pub fn dehalftone_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<DeHalftoneResult, EnhanceError> {
+        run_dehalftone_rgba(self, rgba, width, height)
+    }
+
+    /// Runs tiled 6-class `RegionSeg` (`BgPaper`, `FlatFill`, `InkOutline`, `Halftone`, `Hatching`, `DetailText`).
+    pub fn segment_regions_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<RegionSegResult, EnhanceError> {
+        run_region_seg_rgba(self, rgba, width, height)
+    }
+
+    /// Runs automatic grid-prompted `ObjectSeg` (`EdgeSAM` / `SAM 2.1 Tiny`) for semantic SVG grouping.
+    pub fn segment_objects_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        grid_side: usize,
+    ) -> Result<ObjectSegResult, EnhanceError> {
+        run_object_seg_rgba(self, rgba, width, height, grid_side)
     }
 
     /// Explicitly drops a cached ONNX session for `kind` to reclaim RAM immediately.

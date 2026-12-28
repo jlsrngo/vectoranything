@@ -49,8 +49,17 @@ pub enum ModelKind {
     FontDna,
     /// Storia Google Fonts visual classifier (`storia_font_classify.onnx`, ~62 MB, 3,473 classes).
     StoriaFont,
-    /// Salient foreground segmentation (`birefnet_lite_fp16.onnx` / `isnet-general-use.onnx` / `u2netp.onnx`).
+    /// Salient foreground segmentation (`birefnet_lite_fp16.onnx` / `birefnet_general_fp16.onnx` / `isnet-general-use.onnx` / `u2netp.onnx`).
     RemoveBg,
+    /// 1× de-grain / paper-texture & JPEG restoration (`nafnet_1x_fp16.onnx` / `scunet_color_real_fp16.onnx`).
+    DeGrain,
+    /// 2-Head De-Halftone separator (`dehalftone_2head_fp16.onnx`): outputs `(clean_rgb, halftone_mask)`.
+    DeHalftone,
+    /// 6-class pixel region segmentation (`region_seg_6cls_fp16.onnx`): BgPaper, FlatFill, Ink, Halftone, Hatching, DetailText.
+    RegionSeg,
+    /// Instance segmentation image encoder (`edgesam_encoder_fp16.onnx` / `sam2_1_tiny_encoder_fp16.onnx`).
+    /// Paired decoder is resolved alongside it by replacing `_encoder` -> `_decoder`.
+    ObjectSeg,
 }
 
 impl ModelKind {
@@ -70,6 +79,10 @@ impl ModelKind {
         ModelKind::FontDna,
         ModelKind::StoriaFont,
         ModelKind::RemoveBg,
+        ModelKind::DeGrain,
+        ModelKind::DeHalftone,
+        ModelKind::RegionSeg,
+        ModelKind::ObjectSeg,
     ];
 
     /// Primary recommended filename for this model slot.
@@ -156,12 +169,38 @@ impl ModelKind {
             ModelKind::RemoveBg => &[
                 "birefnet_lite_fp16.onnx",
                 "birefnet_lite.onnx",
+                "birefnet_general_fp16.onnx",
+                "birefnet_general.onnx",
                 "isnet-general-use_fp16.onnx",
                 "isnet-general-use.onnx",
                 "isnet-anime.onnx",
                 "modnet_fp16.onnx",
                 "modnet.onnx",
                 "u2netp.onnx",
+            ],
+            ModelKind::DeGrain => &[
+                "nafnet_1x_fp16.onnx",
+                "nafnet_1x.onnx",
+                "scunet_color_real_fp16.onnx",
+                "scunet_color_real.onnx",
+                "swinir_denoise_fp16.onnx",
+                "swinir_denoise.onnx",
+            ],
+            ModelKind::DeHalftone => &[
+                "dehalftone_2head_fp16.onnx",
+                "dehalftone_2head.onnx",
+                "nafnet_dehalftone_2head_fp16.onnx",
+            ],
+            ModelKind::RegionSeg => &[
+                "region_seg_6cls_fp16.onnx",
+                "region_seg_6cls.onnx",
+                "segformer_region_6cls_fp16.onnx",
+            ],
+            ModelKind::ObjectSeg => &[
+                "edgesam_encoder_fp16.onnx",
+                "edgesam_encoder.onnx",
+                "sam2_1_tiny_encoder_fp16.onnx",
+                "sam2_1_tiny_encoder.onnx",
             ],
         }
     }
@@ -183,6 +222,10 @@ impl ModelKind {
             ModelKind::FontDna => "Analisis Gaya Font 3-Gate (FontDNA-V2)",
             ModelKind::StoriaFont => "Pencari Google Fonts Visual (Storia 3.473 kelas)",
             ModelKind::RemoveBg => "Hapus latar pintar (BiRefNet / ISNet / u2netp)",
+            ModelKind::DeGrain => "De-Grain / Bersihkan Kertas Kusut 1× (NAFNet / SCUNet)",
+            ModelKind::DeHalftone => "De-Halftone 2-Head (Clean RGB + Mask Titik)",
+            ModelKind::RegionSeg => "Peta Area 6-Kelas (SegFormer / ConvNeXt-UNet)",
+            ModelKind::ObjectSeg => "Segmentasi Objek Semantik (EdgeSAM / SAM 2.1 Tiny)",
         }
     }
 
@@ -202,6 +245,7 @@ impl ModelKind {
             | ModelKind::LineArtSketch
             | ModelKind::FontDna => "MIT",
             ModelKind::RemoveBg => "MIT / Apache-2.0",
+            ModelKind::DeGrain | ModelKind::DeHalftone | ModelKind::RegionSeg | ModelKind::ObjectSeg => "MIT / Apache-2.0",
         }
     }
 
@@ -221,7 +265,11 @@ impl ModelKind {
             | ModelKind::OcrRec
             | ModelKind::FontDna
             | ModelKind::StoriaFont
-            | ModelKind::RemoveBg => 1,
+            | ModelKind::RemoveBg
+            | ModelKind::DeGrain
+            | ModelKind::DeHalftone
+            | ModelKind::RegionSeg
+            | ModelKind::ObjectSeg => 1,
         }
     }
 
@@ -242,6 +290,10 @@ impl ModelKind {
             ModelKind::FontDna => "~8.5 MB",
             ModelKind::StoriaFont => "~62 MB",
             ModelKind::RemoveBg => "~4.7–88 MB",
+            ModelKind::DeGrain => "~40–120 MB",
+            ModelKind::DeHalftone => "~45–150 MB",
+            ModelKind::RegionSeg => "~50–110 MB",
+            ModelKind::ObjectSeg => "~40–180 MB",
         }
     }
 
@@ -255,6 +307,10 @@ impl ModelKind {
                 | ModelKind::RestoreLogo
                 | ModelKind::StoriaFont
                 | ModelKind::Upscale4xExternal
+                | ModelKind::DeGrain
+                | ModelKind::DeHalftone
+                | ModelKind::RegionSeg
+                | ModelKind::ObjectSeg
         )
     }
 
@@ -278,7 +334,11 @@ impl ModelKind {
             ModelKind::Upscale4xExternal
             | ModelKind::SpanPhoto
             | ModelKind::RestoreLogo
-            | ModelKind::RemoveBg => None,
+            | ModelKind::RemoveBg
+            | ModelKind::DeGrain
+            | ModelKind::DeHalftone
+            | ModelKind::RegionSeg
+            | ModelKind::ObjectSeg => None,
         }
     }
 
