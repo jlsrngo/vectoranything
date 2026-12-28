@@ -647,6 +647,10 @@ fn trace_rgba_inner(
         }
     }
 
+    if eff.mode == UiMode::Color && eff.colors <= 24 && eff.rapikan >= 15 {
+        cleanup::guard_ink_white_seams_only(&mut data, width as usize, height as usize);
+    }
+
     let raster = Raster::new(width, height, data).map_err(format_trace_error)?;
     let mut params = to_trace_params_with_options(eff, try_logo, opts);
     if bg_removed_by_trace {
@@ -681,7 +685,23 @@ fn trace_rgba_inner(
         return Err("Tidak ada bentuk yang bisa dijiplak. Coba naikkan detail atau ubah ambang.".to_string());
     }
 
-    Ok(svg::serialize(&result, width, height, transparent || (eff.mode == UiMode::Bw && eff.remove_bg)))
+    let mut out = svg::serialize(&result, width, height, transparent || (eff.mode == UiMode::Bw && eff.remove_bg));
+    if eff.rapikan >= 15 && eff.mode != UiMode::Gray {
+        let scale = (width.max(height) as f64 / 1200.0).clamp(0.75, 2.5);
+        let post_cfg = cleanup::SvgPostConfig {
+            corner_angle_deg: 36.0,
+            line_fit_tolerance: 0.75 * scale,
+            min_line_len: 4.0 * scale,
+            merge_color_delta_e: 0.025,
+            min_path_area: 4.0 * scale * scale,
+            simplify_tol_px: 0.9 * scale,
+        };
+        let (opt_svg, post_stats) = cleanup::optimize_svg_geometry_and_colors(&out.svg, &post_cfg);
+        out.svg = opt_svg;
+        out.paths = out.paths.saturating_sub(post_stats.dropped_micro_paths);
+        out.bytes = out.svg.len();
+    }
+    Ok(out)
 }
 
 /// Traces a pre-separated pair of RGBA8 layers (`flat_rgba` from `InkFlat`'s color head +
@@ -902,7 +922,9 @@ fn clean_for_trace(
     } else {
         0
     };
-    let despiked = if params.rapikan >= 15.0 || color_merge != ColorMerge::Ringan {
+    let despiked = if params.rapikan >= 20.0 {
+        cleanup::despike_labels_topology_safe(&mut q.labels, w, h, 3)
+    } else if params.rapikan >= 15.0 || color_merge != ColorMerge::Ringan {
         cleanup::despike_labels_topology_safe(&mut q.labels, w, h, 2)
     } else {
         0

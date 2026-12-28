@@ -273,7 +273,9 @@ pub fn trace_with_kernel(
 
     // 5b. Pure-Rust straight-line promotion, sharp corner locking & OKLab swatch dedup.
     // Run before semantic `<g id="obj-...">` grouping and halftone/hatching injection.
-    if cfg.optimize_geometry {
+    // Skip if `trace_rgba_with_options` already ran it (`rapikan >= 15 && mode != Gray`).
+    let already_optimized = trace_settings.rapikan >= 15 && trace_settings.mode != crate::UiMode::Gray;
+    if cfg.optimize_geometry && !already_optimized {
         let scale = (width.max(height) as f64 / 1200.0).clamp(0.75, 2.5);
         let post_cfg = SvgPostConfig {
             corner_angle_deg: 36.0,
@@ -285,7 +287,7 @@ pub fn trace_with_kernel(
         };
         let (opt_svg, post_stats) = optimize_svg_geometry_and_colors(&trace.svg, &post_cfg);
         trace.svg = opt_svg;
-        trace.paths = post_stats.paths_after;
+        trace.paths = trace.paths.saturating_sub(post_stats.dropped_micro_paths);
     }
 
     // 6. Optional parametric semantic object grouping (run before injecting overlay layers
