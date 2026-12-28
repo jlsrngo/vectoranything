@@ -638,7 +638,7 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
             if s.subs.len() > 1 {
                 // Keep outer & holes aligned: replace any hole that is an exact shape while preserving winding.
                 for hole in s.subs.iter_mut().skip(1) {
-                    if let Some(exact) = crate::shapes::recognise_with_rapikan(hole, aliased, params.rapikan)
+                    if let Some(exact) = crate::shapes::recognise_smart(hole, aliased, params)
                         .and_then(|sh| sh.path().subpaths.into_iter().next())
                     {
                         let turn = |sp: &geom::SubPath| {
@@ -656,7 +656,7 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
                 }
             }
             if let [only] = s.subs.as_slice() {
-                shape = crate::shapes::recognise_with_rapikan(only, aliased, params.rapikan);
+                shape = crate::shapes::recognise_smart(only, aliased, params);
             }
         }
         let path = shape.map_or_else(|| PathData::new(s.subs), |sh| sh.path());
