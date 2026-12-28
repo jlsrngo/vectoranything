@@ -9,3 +9,6 @@ description = "VectorAnything raster-to-SVG tracing backend"
 geom = { path = "../geom" }
 trace = { path = "../trace" }
 ttf-parser = "0.25"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

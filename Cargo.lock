@@ -6963,6 +6963,7 @@ name = "tracer"
 version = "0.1.0"
 dependencies = [
  "geom",
+ "image",
  "trace",
  "ttf-parser",
 ]
