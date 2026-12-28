@@ -21,7 +21,7 @@ pub(crate) fn absorb_slivers_and_false_hues(
     // Scale area caps with image resolution so 1x (~0.7 MP) and 2x (~2.9 MP) behave consistently.
     let area_scale = (n as f64 / (736.0 * 985.0)).clamp(0.4, 4.0);
     let max_sliver_area = (180.0 * area_scale).round() as usize;
-    let max_false_hue_area = (140.0 * area_scale).round() as usize;
+    let max_false_hue_area = (260.0 * area_scale).round() as usize;
 
     let mut visited = vec![false; n];
     let mut queue = VecDeque::new();
@@ -91,14 +91,20 @@ pub(crate) fn absorb_slivers_and_false_hues(
         }
 
         let is_thin_sliver = interior * 5 <= area;
-        let is_small_patch = area <= max_false_hue_area && interior * 2 <= area;
-        if !is_thin_sliver && !is_small_patch {
-            continue;
-        }
-
         let mut nbr_list: Vec<(u16, usize)> = border_counts.into_iter().collect();
         nbr_list.sort_by(|a, b| b.1.cmp(&a.1));
         if nbr_list.len() < 2 {
+            continue;
+        }
+        let total_border: usize = nbr_list.iter().map(|&(_, c)| c).sum();
+        let top2_border_share = if total_border > 0 {
+            (nbr_list[0].1 + nbr_list[1].1) as f64 / total_border as f64
+        } else {
+            0.0
+        };
+        let is_false_bridge_island = area <= max_false_hue_area
+            && (interior * 2 <= area || top2_border_share >= 0.85);
+        if !is_thin_sliver && !is_false_bridge_island {
             continue;
         }
 
@@ -142,15 +148,15 @@ pub(crate) fn absorb_slivers_and_false_hues(
                     }
                 }
 
-                // Check 2: false-hue patch (e.g. grey/olive hatching mis-assigned to blue/brown)
+                // Check 2: false-hue bridge island (e.g. brown speck on blue <-> black edge)
                 // where the actual original pixels sit MUCH closer to segment A <-> B than to
                 // their assigned palette swatch `c_self`.
-                if is_small_patch {
+                if is_false_bridge_island {
                     if let Some(off_orig) = segment_offset(orig_mean, ca, cb, seg_len) {
                         let ratio = off_orig / seg_len;
-                        if off_orig <= 30.0
-                            && ratio < 0.22
-                            && off_orig + 12.0 < dist_orig_to_self
+                        if off_orig <= 36.0
+                            && ratio < 0.28
+                            && off_orig + 10.0 < dist_orig_to_self
                             && ratio < best_score
                         {
                             best_score = ratio;
@@ -185,9 +191,10 @@ pub(crate) fn absorb_slivers_and_false_hues(
 ///
 /// - When `flat_interiors` is `true` (flat color / non-gradient art), pixels whose label
 ///   changed during sliver/false-hue cleanup AND pure interior pixels (all 3×3 neighbors
-///   share the same label) are snapped to their cleaned palette color, while **all edge /
-///   boundary pixels keep their original smooth anti-aliased RGB values**. This eliminates
-///   1px staircase jaggies on curves and circles while keeping interiors 100% uniform.
+///   share the same label) are snapped to their cleaned palette color. On untouched boundary
+///   pixels, if the raw pixel RGB is closest to a **third** active palette swatch absent from
+///   its 4-neighbors, it is also snapped to `q.palette[nl]` so the tracer's second quantization
+///   pass cannot resurrect a discarded foreign color along an `A <-> B` edge.
 /// - When `flat_interiors` is `false` (gradient detection enabled), ONLY pixels whose label
 ///   changed during cleanup are repainted, preserving smooth original gradients elsewhere.
 pub(crate) fn apply_cleaned_labels(
@@ -198,6 +205,23 @@ pub(crate) fn apply_cleaned_labels(
     h: usize,
     flat_interiors: bool,
 ) -> Vec<u8> {
+    let k = q.palette.len();
+    let mut active_swatches: Vec<(u16, [f64; 3])> = Vec::new();
+    if flat_interiors && k >= 3 {
+        let mut used = vec![false; k];
+        for &l in &q.labels {
+            if l != TRANSPARENT && (l as usize) < k {
+                used[l as usize] = true;
+            }
+        }
+        for (idx, &is_used) in used.iter().enumerate() {
+            if is_used {
+                let c = q.palette[idx];
+                active_swatches.push((idx as u16, [c[0] as f64, c[1] as f64, c[2] as f64]));
+            }
+        }
+    }
+
     let mut out = Vec::with_capacity(orig_rgba.len());
     for y in 0..h {
         for x in 0..w {
@@ -221,7 +245,33 @@ pub(crate) fn apply_cleaned_labels(
                     }
                 }
             }
-            if changed || is_interior {
+            let mut foreign_relapse = false;
+            if flat_interiors && !changed && !is_interior && active_swatches.len() >= 3 {
+                let px = [
+                    orig_rgba[p] as f64,
+                    orig_rgba[p + 1] as f64,
+                    orig_rgba[p + 2] as f64,
+                ];
+                let mut nearest_lbl = nl;
+                let mut best_d2 = f64::INFINITY;
+                for &(sl, sc) in &active_swatches {
+                    let d2 = rgb_dist2(px, sc);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        nearest_lbl = sl;
+                    }
+                }
+                if nearest_lbl != nl {
+                    let present_in_4 = (x > 0 && q.labels[i - 1] == nearest_lbl)
+                        || (x + 1 < w && q.labels[i + 1] == nearest_lbl)
+                        || (y > 0 && q.labels[i - w] == nearest_lbl)
+                        || (y + 1 < h && q.labels[i + w] == nearest_lbl);
+                    if !present_in_4 {
+                        foreign_relapse = true;
+                    }
+                }
+            }
+            if changed || is_interior || foreign_relapse {
                 let c = q.palette[nl as usize];
                 out.extend_from_slice(&[c[0], c[1], c[2], orig_rgba[p + 3]]);
             } else {
@@ -294,6 +344,64 @@ mod tests {
         let absorbed = absorb_slivers_and_false_hues(&mut q, &orig, w, h);
         assert_eq!(absorbed, 0);
         assert!(q.labels.contains(&2), "genuine blue feature must be preserved");
+    }
+
+    #[test]
+    fn absorbs_compact_false_brown_bridge_between_blue_and_black() {
+        // 24x24 patch: left half blue, right half black, compact 6x6 island between them
+        // mis-assigned to brown whose original pixels are dark slate on the blue<->black segment.
+        let (w, h) = (24, 24);
+        let mut orig = vec![0u8; w * h * 4];
+        let mut labels = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (rgb, lbl) = if (9..=14).contains(&x) && (9..=14).contains(&y) {
+                    ([45, 78, 92], 2u16) // dark blue-black AA blend mis-assigned to brown!
+                } else if x < 12 {
+                    ([82, 152, 181], 0u16) // blue hoodie
+                } else {
+                    ([10, 10, 10], 1u16) // black ink
+                };
+                orig[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                labels[i] = lbl;
+            }
+        }
+        let mut q = Quantized {
+            labels,
+            palette: vec![[82, 152, 181], [10, 10, 10], [155, 105, 90]],
+        };
+        let absorbed = absorb_slivers_and_false_hues(&mut q, &orig, w, h);
+        assert_eq!(absorbed, 1);
+        assert!(!q.labels.contains(&2), "false brown bridge blob must be absorbed");
+    }
+
+    #[test]
+    fn preserves_genuine_compact_brown_island_between_blue_and_black() {
+        let (w, h) = (24, 24);
+        let mut orig = vec![0u8; w * h * 4];
+        let mut labels = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (rgb, lbl) = if (9..=14).contains(&x) && (9..=14).contains(&y) {
+                    ([155, 105, 90], 2u16) // genuinely brown!
+                } else if x < 12 {
+                    ([82, 152, 181], 0u16)
+                } else {
+                    ([10, 10, 10], 1u16)
+                };
+                orig[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                labels[i] = lbl;
+            }
+        }
+        let mut q = Quantized {
+            labels,
+            palette: vec![[82, 152, 181], [10, 10, 10], [155, 105, 90]],
+        };
+        let absorbed = absorb_slivers_and_false_hues(&mut q, &orig, w, h);
+        assert_eq!(absorbed, 0);
+        assert!(q.labels.contains(&2), "genuine brown island must be preserved");
     }
 
 }

@@ -18,3 +18,7 @@ ort = { version = "2.0.0-rc.15", optional = true, default-features = false, feat
 
 [dev-dependencies]
 tracer = { path = "../tracer" }
+
+[[example]]
+name = "perception_bench"
+required-features = ["onnx"]

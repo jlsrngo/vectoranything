@@ -900,6 +900,11 @@ fn clean_for_trace(
     } else {
         0
     };
+    let despiked = if params.rapikan >= 15.0 || color_merge != ColorMerge::Ringan {
+        cleanup::despike_labels_topology_safe(&mut q.labels, w, h, 2)
+    } else {
+        0
+    };
 
     if merged + tiny_merged > 0 {
         let swatches = cleanup::surviving_swatches(&q);
@@ -911,7 +916,7 @@ fn clean_for_trace(
     }
 
     let flat_interiors = !params.gradients;
-    if !flat_interiors && merged + tiny_merged + reg_merged + a1 + a2 == 0 {
+    if !flat_interiors && merged + tiny_merged + reg_merged + a1 + a2 + despiked == 0 {
         return None;
     }
     let cleaned_rgba =
