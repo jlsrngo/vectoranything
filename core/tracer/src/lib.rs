@@ -9,10 +9,16 @@ mod font_curves;
 mod paint;
 mod svg;
 mod text_curves;
+mod vlm_client;
 
 pub use clipen_bridge::{
     CLIPEN_PIPE_GBNF, ClipenEvalResult, eval_clipen_dsl, find_clipen_binary,
     shift_clipen_at_coords, validate_clipen_gbnf,
+};
+pub use vlm_client::{
+    CLIPEN_VLM_SYSTEM_PROMPT, CLIPEN_VLM_USER_PROMPT, ClipenPipelineOutput, ClipenVlmConfig,
+    DEFAULT_CLIPEN_VLM_URL, isolate_primary_object_rgba, prepare_clipen_artboard_256,
+    probe_vlm_endpoint, run_clipen_vlm_pipeline, strip_markdown_fences,
 };
 pub use font_curves::{
     CLOSEST_MIN_PIXEL_IOU, CURVE_MIN_PIXEL_IOU, FontStyleHint, LocalFontFace, MatchedCurveText,
