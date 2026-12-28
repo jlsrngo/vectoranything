@@ -4,7 +4,9 @@ use std::collections::{HashMap, VecDeque};
 
 use trace::{Quantized, TRANSPARENT};
 
-use super::color_math::{rgb_dist, rgb_dist2, segment_offset};
+use super::color_math::{
+    oklab_dist2, rgb_dist, rgb_dist2, rgb_to_oklab, segment_dist_clamped, segment_offset,
+};
 
 /// Returns the number of absorbed components.
 pub(crate) fn absorb_slivers_and_false_hues(
@@ -148,17 +150,26 @@ pub(crate) fn absorb_slivers_and_false_hues(
                     }
                 }
 
-                // Check 2: false-hue bridge island (e.g. brown speck on blue <-> black edge)
-                // where the actual original pixels sit MUCH closer to segment A <-> B than to
-                // their assigned palette swatch `c_self`.
+                // Check 2: false-hue bridge island (e.g. brown speck on blue <-> black or blue <-> white edge)
+                // using clamped segment distance + majority per-pixel ground truth so near-endpoint
+                // blends (`t <= 0.05`) are not missed.
                 if is_false_bridge_island {
-                    if let Some(off_orig) = segment_offset(orig_mean, ca, cb, seg_len) {
-                        let ratio = off_orig / seg_len;
-                        if off_orig <= 36.0
-                            && ratio < 0.28
-                            && off_orig + 10.0 < dist_orig_to_self
-                            && ratio < best_score
-                        {
+                    let off_orig = segment_dist_clamped(orig_mean, ca, cb, seg_len);
+                    let ratio = off_orig / seg_len;
+                    if off_orig <= 38.0 && ratio < 0.30 && ratio < best_score {
+                        let better_cnt = comp
+                            .iter()
+                            .filter(|&&idx| {
+                                let p = idx * 4;
+                                let px = [
+                                    orig_rgba[p] as f64,
+                                    orig_rgba[p + 1] as f64,
+                                    orig_rgba[p + 2] as f64,
+                                ];
+                                rgb_dist2(px, ca).min(rgb_dist2(px, cb)) < rgb_dist2(px, c_self)
+                            })
+                            .count();
+                        if off_orig + 4.0 < dist_orig_to_self || better_cnt * 2 > area {
                             best_score = ratio;
                             best_pair = Some((a, b));
                         }
@@ -211,11 +222,12 @@ pub(crate) fn absorb_enclosed_counter_false_hues(
         [c[0] as f64, c[1] as f64, c[2] as f64]
     };
 
-    // Pass 1: build 4-connected component IDs and per-component pixel lists + original RGB sums.
+    // Pass 1: build 4-connected component IDs, bounding boxes, and per-component original RGB sums.
     let mut comp_id = vec![u32::MAX; n];
     let mut comp_lbl: Vec<u16> = Vec::new();
     let mut comp_pixels: Vec<Vec<usize>> = Vec::new();
     let mut comp_sum_rgb: Vec<[f64; 3]> = Vec::new();
+    let mut comp_bbox: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut queue = VecDeque::new();
 
     for start in 0..n {
@@ -228,6 +240,8 @@ pub(crate) fn absorb_enclosed_counter_false_hues(
         comp_lbl.push(lbl);
         let mut pixels = Vec::new();
         let mut sum_rgb = [0.0f64; 3];
+        let (sx0, sy0) = (start % w, start / w);
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (sx0, sy0, sx0, sy0);
         queue.push_back(start);
 
         while let Some(i) = queue.pop_front() {
@@ -238,6 +252,10 @@ pub(crate) fn absorb_enclosed_counter_false_hues(
             sum_rgb[2] += orig_rgba[p + 2] as f64;
 
             let (x, y) = (i % w, i / w);
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
             if x > 0 && comp_id[i - 1] == u32::MAX && q.labels[i - 1] == lbl {
                 comp_id[i - 1] = cid;
                 queue.push_back(i - 1);
@@ -257,11 +275,11 @@ pub(crate) fn absorb_enclosed_counter_false_hues(
         }
         comp_pixels.push(pixels);
         comp_sum_rgb.push(sum_rgb);
+        comp_bbox.push((min_x, min_y, max_x, max_y));
     }
 
     let num_comps = comp_lbl.len();
     let mut border_comps: Vec<HashMap<u32, usize>> = vec![HashMap::new(); num_comps];
-    let mut border_lbls: Vec<HashMap<u16, usize>> = vec![HashMap::new(); num_comps];
 
     for y in 0..h {
         for x in 0..w {
@@ -270,31 +288,25 @@ pub(crate) fn absorb_enclosed_counter_false_hues(
             if ci == u32::MAX {
                 continue;
             }
-            let li = comp_lbl[ci as usize];
             if x + 1 < w {
                 let cj = comp_id[i + 1];
                 if cj != u32::MAX && cj != ci {
-                    let lj = comp_lbl[cj as usize];
                     *border_comps[ci as usize].entry(cj).or_insert(0) += 1;
                     *border_comps[cj as usize].entry(ci).or_insert(0) += 1;
-                    *border_lbls[ci as usize].entry(lj).or_insert(0) += 1;
-                    *border_lbls[cj as usize].entry(li).or_insert(0) += 1;
                 }
             }
             if y + 1 < h {
                 let cj = comp_id[i + w];
                 if cj != u32::MAX && cj != ci {
-                    let lj = comp_lbl[cj as usize];
                     *border_comps[ci as usize].entry(cj).or_insert(0) += 1;
                     *border_comps[cj as usize].entry(ci).or_insert(0) += 1;
-                    *border_lbls[ci as usize].entry(lj).or_insert(0) += 1;
-                    *border_lbls[cj as usize].entry(li).or_insert(0) += 1;
                 }
             }
         }
     }
 
     let mut absorbed = 0usize;
+    let mut local_counts: HashMap<u16, usize> = HashMap::new();
     for cid in 0..num_comps {
         let pixels = &comp_pixels[cid];
         let area = pixels.len();
@@ -315,16 +327,34 @@ pub(crate) fn absorb_enclosed_counter_false_hues(
         let Some((&wall_cid, &wall_cnt)) = border_comps[cid].iter().max_by_key(|&(_, &c)| c) else {
             continue;
         };
-        if (wall_cnt as f64 / total_border as f64) < 0.85 {
+        if (wall_cnt as f64 / total_border as f64) < 0.70 {
             continue;
         }
 
         let w_lbl = comp_lbl[wall_cid as usize];
-        let Some((&p_lbl, _)) = border_lbls[wall_cid as usize]
-            .iter()
-            .filter(|&(&nl, _)| nl != lbl && nl != w_lbl)
-            .max_by_key(|&(_, &c)| c)
-        else {
+        // Scan ONLY a tight local window around the island's bbox so a giant connected black outline
+        // can never pull in a distant unrelated color (like yellow graffiti 600px away).
+        let (min_x, min_y, max_x, max_y) = comp_bbox[cid];
+        let wx0 = min_x.saturating_sub(20);
+        let wy0 = min_y.saturating_sub(20);
+        let wx1 = (max_x + 20).min(w - 1);
+        let wy1 = (max_y + 20).min(h - 1);
+        local_counts.clear();
+        for yy in wy0..=wy1 {
+            let row = yy * w;
+            for xx in wx0..=wx1 {
+                let nl = q.labels[row + xx];
+                if nl == TRANSPARENT || nl == lbl || nl == w_lbl {
+                    continue;
+                }
+                let nc = palette_rgb(nl);
+                let luma_n = 0.299 * nc[0] + 0.587 * nc[1] + 0.114 * nc[2];
+                if luma_n >= 42.0 {
+                    *local_counts.entry(nl).or_insert(0) += 1;
+                }
+            }
+        }
+        let Some((&p_lbl, _)) = local_counts.iter().max_by_key(|&(_, &c)| c) else {
             continue;
         };
 
@@ -351,29 +381,55 @@ pub(crate) fn absorb_enclosed_counter_false_hues(
             continue;
         }
 
-        let near_mix_segment = segment_offset(orig_mean, cw, cp, seg_len).is_some_and(|off| {
-            off <= 40.0 && (off / seg_len) < 0.30 && off + 8.0 < dist_orig_to_self
-        });
-        let closer_to_parent = rgb_dist(orig_mean, cp) + 6.0 < dist_orig_to_self;
-
-        if near_mix_segment || closer_to_parent {
-            for &idx in pixels {
-                let p = idx * 4;
-                let px = [
-                    orig_rgba[p] as f64,
-                    orig_rgba[p + 1] as f64,
-                    orig_rgba[p + 2] as f64,
-                ];
-                // Because an enclosed counter (e.g. hole of 'P'/'D') is anti-aliased toward the surrounding
-                // wall `cw`, any pixel genuinely separated from `cw` (>= 25% of wall-to-parent distance)
-                // represents the outer background `p_lbl` peeking through the counter rather than `w_lbl`.
-                q.labels[idx] = if rgb_dist(px, cw) >= 0.25 * seg_len {
-                    p_lbl
-                } else {
-                    w_lbl
-                };
+        let off_orig = segment_dist_clamped(orig_mean, cw, cp, seg_len);
+        if off_orig <= 40.0 && (off_orig / seg_len) < 0.30 {
+            let better_cnt = pixels
+                .iter()
+                .filter(|&&idx| {
+                    let p = idx * 4;
+                    let px = [
+                        orig_rgba[p] as f64,
+                        orig_rgba[p + 1] as f64,
+                        orig_rgba[p + 2] as f64,
+                    ];
+                    rgb_dist2(px, cp).min(rgb_dist2(px, cw)) < rgb_dist2(px, c_self)
+                })
+                .count();
+            let orig_lab = rgb_to_oklab([
+                orig_mean[0].round().clamp(0.0, 255.0) as u8,
+                orig_mean[1].round().clamp(0.0, 255.0) as u8,
+                orig_mean[2].round().clamp(0.0, 255.0) as u8,
+            ]);
+            let self_lab = rgb_to_oklab(q.palette[lbl as usize]);
+            let parent_lab = rgb_to_oklab(q.palette[p_lbl as usize]);
+            let dot_parent = orig_lab[1] * parent_lab[1] + orig_lab[2] * parent_lab[2];
+            let dot_self = orig_lab[1] * self_lab[1] + orig_lab[2] * self_lab[2];
+            let opposite_hue_to_self = dot_parent > 0.00015 && dot_self < -0.00010;
+            if off_orig + 4.0 < dist_orig_to_self || better_cnt * 2 > area || opposite_hue_to_self {
+                let luma_w = 0.299 * cw[0] + 0.587 * cw[1] + 0.114 * cw[2];
+                for &idx in pixels {
+                    let p = idx * 4;
+                    let px = [
+                        orig_rgba[p] as f64,
+                        orig_rgba[p + 1] as f64,
+                        orig_rgba[p + 2] as f64,
+                    ];
+                    q.labels[idx] = if luma_w >= 190.0 {
+                        // Light letter wall (e.g. white 'P'/'D'): any pixel separated from `cw`
+                        // by >= 25% of wall-to-parent distance reveals outer background `p_lbl`.
+                        if rgb_dist(px, cw) >= 0.25 * seg_len {
+                            p_lbl
+                        } else {
+                            w_lbl
+                        }
+                    } else if rgb_dist2(px, cp) <= rgb_dist2(px, cw) {
+                        p_lbl
+                    } else {
+                        w_lbl
+                    };
+                }
+                absorbed += 1;
             }
-            absorbed += 1;
         }
     }
 
@@ -410,7 +466,7 @@ pub(crate) fn apply_cleaned_labels(
         for (idx, &is_used) in used.iter().enumerate() {
             if is_used {
                 let c = q.palette[idx];
-                active_swatches.push((idx as u16, [c[0] as f64, c[1] as f64, c[2] as f64]));
+                active_swatches.push((idx as u16, rgb_to_oklab(c)));
             }
         }
     }
@@ -440,15 +496,11 @@ pub(crate) fn apply_cleaned_labels(
             }
             let mut foreign_relapse = false;
             if !changed && !is_interior && active_swatches.len() >= 3 {
-                let px = [
-                    orig_rgba[p] as f64,
-                    orig_rgba[p + 1] as f64,
-                    orig_rgba[p + 2] as f64,
-                ];
+                let px_lab = rgb_to_oklab([orig_rgba[p], orig_rgba[p + 1], orig_rgba[p + 2]]);
                 let mut nearest_lbl = nl;
                 let mut best_d2 = f64::INFINITY;
-                for &(sl, sc) in &active_swatches {
-                    let d2 = rgb_dist2(px, sc);
+                for &(sl, sc_lab) in &active_swatches {
+                    let d2 = oklab_dist2(px_lab, sc_lab);
                     if d2 < best_d2 {
                         best_d2 = d2;
                         nearest_lbl = sl;
@@ -759,6 +811,113 @@ mod tests {
             &[98, 141, 165],
             "boundary pixel must snap to its label color instead of relapsing to absent brown"
         );
+    }
+
+    #[test]
+    fn giant_black_outline_uses_local_blue_not_distant_yellow() {
+        // 80x40: giant connected black outline (1) touches huge bright yellow block (2) on left (x < 35)
+        // and blue hoodie (0) on right (x > 45). Small lilac pocket (3) enclosed inside black outline
+        // at x=58..61, y=18..21 has dark blue-gray original pixels [72, 102, 120].
+        // Must snap to LOCAL blue (0), NEVER distant yellow (2)!
+        let (w, h) = (80, 40);
+        let mut orig = vec![0u8; w * h * 4];
+        let mut labels = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (rgb, lbl) = if (58..=61).contains(&x) && (18..=21).contains(&y) {
+                    ([72, 102, 120], 3u16) // lilac pocket inside black outline
+                } else if (30..=66).contains(&x) && (12..=27).contains(&y) {
+                    ([12, 12, 14], 1u16) // giant connected black outline
+                } else if x < 35 {
+                    ([248, 232, 48], 2u16) // huge distant yellow graffiti
+                } else {
+                    ([98, 141, 165], 0u16) // local blue hoodie
+                };
+                orig[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                labels[i] = lbl;
+            }
+        }
+        let mut q = Quantized {
+            labels,
+            palette: vec![
+                [98, 141, 165],  // 0: blue
+                [12, 12, 14],    // 1: black
+                [248, 232, 48],  // 2: yellow
+                [209, 198, 216], // 3: lilac
+            ],
+        };
+        let absorbed = absorb_enclosed_counter_false_hues(&mut q, &orig, w, h);
+        assert_eq!(absorbed, 1);
+        for y in 18..=21 {
+            for x in 58..=61 {
+                assert_ne!(q.labels[y * w + x], 2, "must NEVER pull distant yellow into black outline");
+                assert_eq!(q.labels[y * w + x], 0, "pocket should snap to local blue hoodie");
+            }
+        }
+    }
+
+    #[test]
+    fn absorbs_sap_std_brown_notch_near_blue_endpoint() {
+        // 24x24: Blue [98,141,165] (0), White [250,250,250] (1), small notch between them labeled
+        // Brown [140,120,114] (2) whose original pixels are [123,139,144] (t ≈ 0.044 near blue).
+        let (w, h) = (24, 24);
+        let mut orig = vec![0u8; w * h * 4];
+        let mut labels = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (rgb, lbl) = if (10..=13).contains(&x) && (10..=13).contains(&y) {
+                    ([123, 139, 144], 2u16)
+                } else if x < 12 {
+                    ([98, 141, 165], 0u16)
+                } else {
+                    ([250, 250, 250], 1u16)
+                };
+                orig[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                labels[i] = lbl;
+            }
+        }
+        let mut q = Quantized {
+            labels,
+            palette: vec![[98, 141, 165], [250, 250, 250], [140, 120, 114]],
+        };
+        let absorbed = absorb_slivers_and_false_hues(&mut q, &orig, w, h);
+        assert_eq!(absorbed, 1);
+        assert!(!q.labels.contains(&2), "brown notch near blue endpoint must be absorbed");
+        assert_eq!(q.labels[11 * w + 11], 0, "brown notch pixels must snap to blue");
+    }
+
+    #[test]
+    fn absorbs_shadowed_blue_p_counter_with_opposite_hue_to_brown() {
+        // Measured pixels inside the enclosed 'P' counter of SAP STD: shadowed cool blue [115,130,138]
+        // inside white [250,250,250] on blue hoodie [98,141,165], mis-labeled brown [140,120,114].
+        // OKLab chroma points toward blue (same sign as hoodie) and opposite to brown.
+        let (w, h) = (24, 24);
+        let mut orig = vec![0u8; w * h * 4];
+        let mut labels = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (rgb, lbl) = if (10..=11).contains(&x) && (10..=13).contains(&y) {
+                    ([115, 130, 138], 2u16)
+                } else if (5..=17).contains(&x) && (5..=17).contains(&y) {
+                    ([250, 250, 250], 1u16)
+                } else {
+                    ([98, 141, 165], 0u16)
+                };
+                orig[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                labels[i] = lbl;
+            }
+        }
+        let mut q = Quantized {
+            labels,
+            palette: vec![[98, 141, 165], [250, 250, 250], [140, 120, 114]],
+        };
+        let absorbed = absorb_enclosed_counter_false_hues(&mut q, &orig, w, h);
+        assert_eq!(absorbed, 1);
+        assert!(!q.labels.contains(&2), "shadowed-blue 'P' counter mis-labeled brown must be absorbed");
+        assert_eq!(q.labels[11 * w + 10], 0, "'P' counter pixels must snap to blue hoodie");
     }
 
 }
