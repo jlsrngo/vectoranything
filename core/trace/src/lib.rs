@@ -58,6 +58,8 @@ mod level;
 mod logo;
 mod mosaic;
 mod quantize;
+#[cfg(test)]
+mod rapikan_tests;
 mod seam;
 mod shapes;
 mod smooth;
