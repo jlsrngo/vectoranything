@@ -4,16 +4,62 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use geom::{PathData, PathEl};
-use trace::{TraceResult, TracedGradient, TracedShape};
+use trace::{SeamFills, TraceResult, TracedGradient, TracedShape};
 
 use crate::{PaletteSwatch, TraceOutput};
 
 /// Serializes a `TraceResult` into a standalone pure SVG document (no `<image>`).
+#[allow(dead_code)]
 pub fn serialize(result: &TraceResult, width: u32, height: u32, transparent: bool) -> TraceOutput {
+    serialize_with_seams(result, None, width, height, transparent)
+}
+
+/// Serializes a `TraceResult` with optional [`SeamFills`] under-strokes so abutting shared-seam
+/// paths never display anti-aliased hairline gaps when zoomed in.
+pub fn serialize_with_seams(
+    result: &TraceResult,
+    seams: Option<&SeamFills>,
+    width: u32,
+    height: u32,
+    transparent: bool,
+) -> TraceOutput {
     let mut defs = String::new();
     let mut color_pixels: HashMap<[u8; 3], usize> = HashMap::new();
     let mut total_pixels: usize = 0;
     let mut grad_id = 0usize;
+
+    let mut seam_layer = String::new();
+    if let Some(sf) = seams.filter(|s| !s.strokes.is_empty()) {
+        let clip_d = path_to_d(&sf.clip);
+        let has_clip = !clip_d.is_empty();
+        if has_clip {
+            let _ = write!(defs, r#"<clipPath id="va-seam-clip"><path d="{clip_d}"/></clipPath>"#);
+            seam_layer.push_str(r#"<g id="SeamFills" clip-path="url(#va-seam-clip)">"#);
+        } else {
+            seam_layer.push_str(r#"<g id="SeamFills">"#);
+        }
+        for sp in &sf.strokes {
+            let d = path_to_d(&sp.path);
+            if d.is_empty() {
+                continue;
+            }
+            let stroke_attr = if let Some(grad) = &sp.gradient {
+                grad_id += 1;
+                let id = format!("va-sg{grad_id}");
+                write_gradient_def(&mut defs, &id, grad);
+                format!("url(#{id})")
+            } else {
+                hex_color(sp.color)
+            };
+            let sw = sp.stroke.unwrap_or(1.5).max(0.5);
+            let _ = write!(
+                seam_layer,
+                r#"<path d="{d}" fill="none" stroke="{stroke_attr}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"/>"#,
+                fmt_num(sw)
+            );
+        }
+        seam_layer.push_str("</g>");
+    }
 
     let mut elements: Vec<String> = Vec::with_capacity(result.paths.len());
     for tp in &result.paths {
@@ -88,13 +134,16 @@ pub fn serialize(result: &TraceResult, width: u32, height: u32, transparent: boo
         }
     }
 
-    let mut svg = String::with_capacity(defs.len() + body.len() + 160);
+    let mut svg = String::with_capacity(defs.len() + seam_layer.len() + body.len() + 160);
     let _ = write!(
         svg,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">"#
     );
     if !defs.is_empty() {
         let _ = write!(svg, "<defs>{defs}</defs>");
+    }
+    if !seam_layer.is_empty() {
+        svg.push_str(&seam_layer);
     }
     svg.push_str(&body);
     svg.push_str("</svg>");
@@ -396,5 +445,59 @@ mod tests {
         );
         let d = path_to_d(&PathData { subpaths: vec![sp] });
         assert_eq!(d, "M0 0 L10 0 L10 10Z");
+    }
+
+    #[test]
+    fn emits_clipped_seam_fills_under_paths() {
+        let mut r = TraceResult::default();
+        let rect = PathData {
+            subpaths: vec![SubPath::polyline(
+                &[
+                    Point::new(0.0, 0.0),
+                    Point::new(20.0, 0.0),
+                    Point::new(20.0, 20.0),
+                    Point::new(0.0, 20.0),
+                ],
+                true,
+            )],
+        };
+        r.paths.push(trace::TracedPath {
+            path: rect.clone(),
+            color: [228, 78, 42],
+            pixels: 400,
+            stroke: None,
+            widths: Vec::new(),
+            shape: None,
+            gradient: None,
+            square_caps: false,
+        });
+        let seams = SeamFills {
+            strokes: vec![trace::TracedPath {
+                path: PathData {
+                    subpaths: vec![SubPath::polyline(
+                        &[Point::new(20.0, 0.0), Point::new(20.0, 20.0)],
+                        false,
+                    )],
+                },
+                color: [228, 78, 42],
+                pixels: 0,
+                stroke: Some(1.5),
+                widths: Vec::new(),
+                shape: None,
+                gradient: None,
+                square_caps: false,
+            }],
+            clip: rect,
+        };
+        let out = serialize_with_seams(&r, Some(&seams), 40, 20, false);
+        let seam_pos = out
+            .svg
+            .find(r#"<g id="SeamFills" clip-path="url(#va-seam-clip)">"#)
+            .expect("SeamFills");
+        let fill_pos = out.svg.find(r##"fill="#e44e2a""##).expect("fill path");
+        assert!(out.svg.contains(r#"<clipPath id="va-seam-clip">"#));
+        assert!(seam_pos < fill_pos, "SeamFills must render underneath filled paths");
+        let plain = serialize(&r, 40, 20, false);
+        assert!(!plain.svg.contains("SeamFills"));
     }
 }

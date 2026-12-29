@@ -5,7 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use trace::{Quantized, TRANSPARENT};
 
 use super::color_math::{
-    oklab_dist2, rgb_dist, rgb_dist2, rgb_to_oklab, segment_dist_clamped, segment_offset,
+    oklab_dist2, rgb_dist, rgb_dist2, rgb_to_oklab, same_hue_family, segment_dist_clamped,
+    segment_offset,
 };
 
 /// Returns the number of absorbed components.
@@ -20,8 +21,8 @@ pub(crate) fn absorb_slivers_and_false_hues(
         return 0;
     }
 
-    // Scale area caps with image resolution so 1x (~0.7 MP) and 2x (~2.9 MP) behave consistently.
-    let area_scale = (n as f64 / (736.0 * 985.0)).clamp(0.4, 4.0);
+    // Scale area caps with image resolution so 1x (~0.7 MP), 2x (~2.9 MP), and 4x (~12 MP) behave consistently.
+    let area_scale = (n as f64 / (736.0 * 985.0)).clamp(0.4, 16.0);
     let max_sliver_area = (180.0 * area_scale).round() as usize;
     let max_false_hue_area = (260.0 * area_scale).round() as usize;
 
@@ -214,7 +215,7 @@ pub(crate) fn absorb_enclosed_counter_false_hues(
         return 0;
     }
 
-    let area_scale = (n as f64 / (736.0 * 985.0)).clamp(0.4, 4.0);
+    let area_scale = (n as f64 / (736.0 * 985.0)).clamp(0.4, 16.0);
     let max_counter_area = (360.0 * area_scale).round() as usize;
 
     let palette_rgb = |l: u16| -> [f64; 3] {
@@ -471,6 +472,12 @@ pub(crate) fn apply_cleaned_labels(
         }
     }
 
+    // On high-resolution upscaled flat-color rasters (>= 3.5 MP, e.g. 2x/4x upscales),
+    // pixel resolution already provides sub-pixel geometry; snapping all opaque pixels
+    // to their cleaned rich palette color prevents the tracer's second quantization pass
+    // from resurrecting washed-out AA edge distortions along multi-color corners.
+    let snap_all_flat = flat_interiors && (w * h) >= 3_500_000;
+
     let mut out = Vec::with_capacity(orig_rgba.len());
     for y in 0..h {
         for x in 0..w {
@@ -479,6 +486,11 @@ pub(crate) fn apply_cleaned_labels(
             let nl = q.labels[i];
             if nl == TRANSPARENT {
                 out.extend_from_slice(&[255, 255, 255, 0]);
+                continue;
+            }
+            if snap_all_flat {
+                let c = q.palette[nl as usize];
+                out.extend_from_slice(&[c[0], c[1], c[2], orig_rgba[p + 3]]);
                 continue;
             }
             let changed = nl != initial_labels[i];
@@ -525,6 +537,629 @@ pub(crate) fn apply_cleaned_labels(
         }
     }
     out
+}
+
+/// Resolution-scaled speckle removal that distinguishes dirty edge splinters and flat-fill
+/// grain dust from intentional high-contrast micro-features.
+///
+/// - Any component `< max_speck_px` is absorbed into its dominant touching neighbor, EXCEPT:
+///   1) Cleanly enclosed (`>= 90%` bright border) dark ink dots whose **actual original pixels**
+///      are truly dark (`luma_self < 65 && orig_luma < 105`), which only drop below `min_dot_px`.
+///   2) Cleanly enclosed (`>= 90%` dark border) bright specular glints whose **actual original
+///      pixels** are truly bright (`luma_self >= 220 && orig_luma >= 210`), which drop below
+///      `min_dot_px * 3` — eliminating mid-brown AA pinholes inside dark ink while keeping
+///      genuine white eye star glints intact.
+pub(crate) fn denoise_contrast_aware(
+    q: &mut Quantized,
+    orig_rgba: &[u8],
+    w: usize,
+    h: usize,
+    min_dot_px: usize,
+    max_speck_px: usize,
+) -> usize {
+    let n = w * h;
+    if n == 0 || q.labels.len() != n || orig_rgba.len() < n * 4 || max_speck_px <= 1 || q.palette.is_empty() {
+        return 0;
+    }
+    let min_dot = min_dot_px.min(max_speck_px);
+    let min_glint = (min_dot * 3).min(max_speck_px);
+    let k = q.palette.len();
+    let luma = |l: u16| -> f64 {
+        let c = q.palette[l as usize];
+        0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64
+    };
+
+    let mut visited = vec![false; n];
+    let mut queue = VecDeque::new();
+    let mut comp = Vec::new();
+    let mut removed = 0usize;
+
+    for start in 0..n {
+        let lbl = q.labels[start];
+        if visited[start] || lbl == TRANSPARENT || (lbl as usize) >= k {
+            continue;
+        }
+        visited[start] = true;
+        comp.clear();
+        queue.push_back(start);
+
+        let mut border_counts: HashMap<u16, usize> = HashMap::new();
+        let mut total_border = 0usize;
+        let mut sum_orig_luma = 0.0f64;
+
+        while let Some(i) = queue.pop_front() {
+            comp.push(i);
+            let p = i * 4;
+            sum_orig_luma += 0.299 * orig_rgba[p] as f64
+                + 0.587 * orig_rgba[p + 1] as f64
+                + 0.114 * orig_rgba[p + 2] as f64;
+            let (x, y) = (i % w, i / w);
+            for nb in [
+                (x > 0).then(|| i - 1),
+                (x + 1 < w).then(|| i + 1),
+                (y > 0).then(|| i - w),
+                (y + 1 < h).then(|| i + w),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let nl = q.labels[nb];
+                if nl == lbl {
+                    if !visited[nb] {
+                        visited[nb] = true;
+                        queue.push_back(nb);
+                    }
+                } else if nl != TRANSPARENT && (nl as usize) < k {
+                    *border_counts.entry(nl).or_insert(0) += 1;
+                    total_border += 1;
+                }
+            }
+        }
+
+        let area = comp.len();
+        if area == 0 || area >= max_speck_px || total_border == 0 {
+            continue;
+        }
+        let Some((&dom_lbl, &_)) = border_counts.iter().max_by_key(|&(_, &c)| c) else {
+            continue;
+        };
+
+        let luma_self = luma(lbl);
+        let orig_luma = sum_orig_luma / area as f64;
+        let is_light_paper = |nl: u16| -> bool {
+            let c = q.palette[nl as usize];
+            let chr = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+            luma(nl) >= 200.0 && chr <= 42
+        };
+        let bright_border: usize = border_counts
+            .iter()
+            .filter(|&(&nl, _)| is_light_paper(nl))
+            .map(|(_, &c)| c)
+            .sum();
+        let dark_border: usize = border_counts
+            .iter()
+            .filter(|&(&nl, _)| luma(nl) < 65.0)
+            .map(|(_, &c)| c)
+            .sum();
+
+        let cutoff = if luma_self < 65.0 && orig_luma < 105.0 && bright_border * 10 >= total_border * 9 {
+            min_dot
+        } else if luma_self >= 220.0 && orig_luma >= 210.0 && dark_border * 10 >= total_border * 9 {
+            min_glint
+        } else {
+            max_speck_px
+        };
+
+        if area < cutoff {
+            for &idx in &comp {
+                q.labels[idx] = dom_lbl;
+            }
+            removed += 1;
+        }
+    }
+
+    removed
+}
+
+/// Snaps small washed-out / false-color distortion patches (e.g. a pale green↔cream AA patch
+/// mis-assigned to yellow, a red↔cream rim mis-assigned to pink, or a mid-brown AA pinhole
+/// inside dark ink mis-assigned to cream) into their richer touching neighbor colors using
+/// the true original pixels in `orig_rgba`.
+///
+/// True dark ink (`luma_self < 55`) and genuine saturated small accents whose original pixels
+/// actually match their assigned swatch (`dist_self < dist_neighbor`) remain untouched.
+pub(crate) fn snap_washed_distorted_regions(
+    q: &mut Quantized,
+    orig_rgba: &[u8],
+    w: usize,
+    h: usize,
+) -> usize {
+    let n = w * h;
+    let k = q.palette.len();
+    if n == 0 || q.labels.len() != n || orig_rgba.len() < n * 4 || k < 3 {
+        return 0;
+    }
+
+    let orig_scale = (n as f64 / (727.0 * 1024.0)).clamp(0.5, 16.0);
+    let max_distort_area = (85.0 * orig_scale).round() as usize;
+    let max_tiny_outlier = (24.0 * orig_scale).round() as usize;
+    let max_faded_area = (180.0 * orig_scale).round() as usize;
+    let max_chalky_area = (70.0 * orig_scale).round() as usize;
+
+    let palette_rgb = |l: u16| -> [f64; 3] {
+        let c = q.palette[l as usize];
+        [c[0] as f64, c[1] as f64, c[2] as f64]
+    };
+    let rgb_chroma = |c: [u8; 3]| -> u8 { c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]) };
+    let rgb_luma = |c: [f64; 3]| -> f64 { 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2] };
+    let lightest_paper: Option<[f64; 3]> = q
+        .palette
+        .iter()
+        .filter(|&&c| rgb_chroma(c) <= 45)
+        .map(|&c| [c[0] as f64, c[1] as f64, c[2] as f64])
+        .filter(|&c| rgb_luma(c) >= 210.0)
+        .max_by(|a, b| rgb_luma(*a).total_cmp(&rgb_luma(*b)));
+
+    let mut visited = vec![false; n];
+    let mut queue = VecDeque::new();
+    let mut comp = Vec::new();
+    let mut snapped = 0usize;
+
+    for start in 0..n {
+        let lbl = q.labels[start];
+        if visited[start] || lbl == TRANSPARENT || (lbl as usize) >= k {
+            continue;
+        }
+        visited[start] = true;
+        comp.clear();
+        queue.push_back(start);
+
+        let mut border_counts: HashMap<u16, usize> = HashMap::new();
+        let mut sum_rgb = [0.0f64; 3];
+
+        while let Some(i) = queue.pop_front() {
+            comp.push(i);
+            let p = i * 4;
+            sum_rgb[0] += orig_rgba[p] as f64;
+            sum_rgb[1] += orig_rgba[p + 1] as f64;
+            sum_rgb[2] += orig_rgba[p + 2] as f64;
+
+            let (x, y) = (i % w, i / w);
+            for nb in [
+                (x > 0).then(|| i - 1),
+                (x + 1 < w).then(|| i + 1),
+                (y > 0).then(|| i - w),
+                (y + 1 < h).then(|| i + w),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let nl = q.labels[nb];
+                if nl == lbl {
+                    if !visited[nb] {
+                        visited[nb] = true;
+                        queue.push_back(nb);
+                    }
+                } else if nl != TRANSPARENT && (nl as usize) < k {
+                    *border_counts.entry(nl).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let area = comp.len();
+        if area == 0 || area > max_faded_area || border_counts.is_empty() {
+            continue;
+        }
+
+        let c_self = palette_rgb(lbl);
+        let luma_self = rgb_luma(c_self);
+        // Never touch dark ink strokes or stippled dark dots.
+        if luma_self < 55.0 {
+            continue;
+        }
+
+        let inv_area = 1.0 / area as f64;
+        let orig_mean = [
+            sum_rgb[0] * inv_area,
+            sum_rgb[1] * inv_area,
+            sum_rgb[2] * inv_area,
+        ];
+        let orig_mean_u8 = [
+            orig_mean[0].round().clamp(0.0, 255.0) as u8,
+            orig_mean[1].round().clamp(0.0, 255.0) as u8,
+            orig_mean[2].round().clamp(0.0, 255.0) as u8,
+        ];
+        let orig_luma = rgb_luma(orig_mean);
+        let dist_self = rgb_dist(orig_mean, c_self);
+
+        let mut nbr_list: Vec<(u16, usize)> = border_counts.into_iter().collect();
+        nbr_list.sort_by(|a, b| b.1.cmp(&a.1));
+
+        // Rule 4: Faded-tint / chalky-grain highlight smudge sitting directly inside a rich
+        // chromatic fill (e.g. pale pastel-pink grain `[254,194,210]` mis-quantized to cream
+        // inside solid pink pants `#fb92ba`, chalky orange-red noise on red roof tiles, or
+        // pale sage highlight blotches mis-quantized to yellow on a green vine/leaf).
+        // Strictly skips ink-enclosed neutral cream shapes (teeth/clouds/eyes) AND genuine
+        // bright paint splatters whose original pixels closely match `c_self` (`dist_self < 38`).
+        let mut non_ink_total = 0usize;
+        let mut dom_non_ink: Option<(u16, usize)> = None;
+        for &(nl, cnt) in &nbr_list {
+            let nc_u8 = q.palette[nl as usize];
+            let nc = palette_rgb(nl);
+            if rgb_luma(nc) < 56.0 && rgb_chroma(nc_u8) <= 44 {
+                continue;
+            }
+            non_ink_total += cnt;
+            if dom_non_ink.is_none_or(|(_, bc)| cnt > bc) {
+                dom_non_ink = Some((nl, cnt));
+            }
+        }
+        if let Some((dom_lbl, dom_cnt)) = dom_non_ink {
+            if non_ink_total > 0 && dom_cnt * 100 >= non_ink_total * 55 {
+                let strong_surround = dom_cnt * 100 >= non_ink_total * 70;
+                let c_dom_u8 = q.palette[dom_lbl as usize];
+                let c_dom = palette_rgb(dom_lbl);
+                let luma_dom = rgb_luma(c_dom);
+                let dist_dom = rgb_dist(orig_mean, c_dom);
+                let dluma_dom = (orig_luma - luma_dom).abs();
+                let white = [255.0, 255.0, 255.0];
+                let mut off_tint_line = f64::INFINITY;
+                let tint_seg_len = rgb_dist(c_dom, white);
+                if tint_seg_len >= 40.0 {
+                    off_tint_line = off_tint_line.min(segment_dist_clamped(orig_mean, c_dom, white, tint_seg_len));
+                }
+                if let Some(paper) = lightest_paper {
+                    let paper_len = rgb_dist(c_dom, paper);
+                    if paper_len >= 40.0 {
+                        off_tint_line = off_tint_line.min(segment_dist_clamped(orig_mean, c_dom, paper, paper_len));
+                    }
+                }
+                let is_subtle_same_hue = strong_surround
+                    && rgb_chroma(c_dom_u8) >= 35
+                    && rgb_chroma(orig_mean_u8) >= 22
+                    && same_hue_family(orig_mean_u8, c_dom_u8, 30.0)
+                    && dluma_dom <= 50.0
+                    && dist_dom <= 82.0
+                    && dist_self >= 16.0
+                    && orig_luma < 242.0;
+                // Pale near-white tint smudge sitting right inside a pastel chromatic tile (e.g.
+                // pale lavender smudge `[242,227,241]` on `#cdcbfc` lavender tile, dist_dom=47).
+                let is_pastel_tint_smudge = strong_surround
+                    && area <= max_chalky_area
+                    && rgb_chroma(c_dom_u8) >= 35
+                    && rgb_chroma(orig_mean_u8) >= 10
+                    && dist_dom <= 55.0
+                    && dist_self >= 18.0
+                    && off_tint_line <= 22.0
+                    && orig_luma < 242.0;
+                // Rule 4b: Small chalky highlight of a darker rich color (red roof, green vine)
+                // lying on the `c_dom <-> white` or `c_dom <-> lightest_paper` tinting line while
+                // far from its bogus foreign swatch `c_self` (`dist_self >= 38`, or `>= 55` along
+                // thin vine edges). Real splatters on blue shoes have `dist_self <= 32` and stay intact.
+                let is_chalky_tint_noise = area <= max_chalky_area
+                    && rgb_chroma(c_dom_u8) >= 35
+                    && rgb_chroma(orig_mean_u8) >= 20
+                    && orig_luma < 240.0
+                    && ((strong_surround && dist_self >= 38.0 && off_tint_line <= 42.0)
+                        || (dist_self >= 55.0 && off_tint_line <= 48.0));
+                if is_subtle_same_hue || is_pastel_tint_smudge || is_chalky_tint_noise {
+                    for &idx in &comp {
+                        q.labels[idx] = dom_lbl;
+                    }
+                    snapped += 1;
+                    continue;
+                }
+            }
+        }
+
+        if area > max_distort_area {
+            continue;
+        }
+
+        let top_k = nbr_list.len().min(4);
+        let Some((best_nb, best_nb_dist)) = nbr_list
+            .iter()
+            .take(top_k)
+            .map(|&(nl, _)| (nl, rgb_dist(orig_mean, palette_rgb(nl))))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        else {
+            continue;
+        };
+
+        // Rule 1: Original pixels are genuinely closer to a touching neighbor than to `c_self`
+        // (e.g. green leaf pixel mis-labeled yellow, red roof pixel mis-labeled pink, mid-brown AA
+        // pinhole mis-labeled cream).
+        if best_nb_dist + 4.0 < dist_self {
+            if top_k >= 2 {
+                let (a, b) = (nbr_list[0].0, nbr_list[1].0);
+                let (ca, cb) = (palette_rgb(a), palette_rgb(b));
+                for &idx in &comp {
+                    let p = idx * 4;
+                    let px = [orig_rgba[p] as f64, orig_rgba[p + 1] as f64, orig_rgba[p + 2] as f64];
+                    q.labels[idx] = if rgb_dist2(px, ca) <= rgb_dist2(px, cb) { a } else { b };
+                }
+            } else {
+                for &idx in &comp {
+                    q.labels[idx] = best_nb;
+                }
+            }
+            snapped += 1;
+            continue;
+        }
+
+        // Rule 2: Washed-out AA bridge sitting along the linear segment between two touching
+        // neighbors `A <-> B` while far from its assigned foreign swatch `c_self`.
+        if top_k >= 2 && dist_self >= 42.0 {
+            let mut best_pair: Option<(u16, u16, f64)> = None;
+            for i in 0..top_k {
+                for j in (i + 1)..top_k {
+                    let (a, b) = (nbr_list[i].0, nbr_list[j].0);
+                    let (ca, cb) = (palette_rgb(a), palette_rgb(b));
+                    let seg_len = rgb_dist(ca, cb);
+                    if seg_len < 30.0 {
+                        continue;
+                    }
+                    let off_orig = segment_dist_clamped(orig_mean, ca, cb, seg_len);
+                    let ratio = off_orig / seg_len;
+                    if off_orig <= 44.0
+                        && ratio <= 0.32
+                        && off_orig + 10.0 < dist_self
+                        && best_pair.is_none_or(|(_, _, bo)| off_orig < bo)
+                    {
+                        best_pair = Some((a, b, off_orig));
+                    }
+                }
+            }
+            if let Some((a, b, _)) = best_pair {
+                let (ca, cb) = (palette_rgb(a), palette_rgb(b));
+                for &idx in &comp {
+                    let p = idx * 4;
+                    let px = [orig_rgba[p] as f64, orig_rgba[p + 1] as f64, orig_rgba[p + 2] as f64];
+                    q.labels[idx] = if rgb_dist2(px, ca) <= rgb_dist2(px, cb) { a } else { b };
+                }
+                snapped += 1;
+                continue;
+            }
+        }
+
+        // Rule 3: Tiny severely washed-out outlier whose original pixels do not resemble its
+        // assigned swatch at all (`dist_self >= 75`) and is not a bright specular highlight.
+        if area <= max_tiny_outlier
+            && dist_self >= 75.0
+            && orig_luma < 210.0
+            && best_nb_dist <= dist_self + 18.0
+        {
+            for &idx in &comp {
+                q.labels[idx] = best_nb;
+            }
+            snapped += 1;
+        }
+    }
+
+    snapped
+}
+
+/// Absorbs razor-thin elongated non-ink slivers (cracked roof splinters, pinched edge strips,
+/// or sealed hairline pockets behind repaired ink breaks) that survived area-only denoising
+/// because their length inflated their pixel area.
+///
+/// Uses a rotation-invariant Euclidean perimeter estimator (`0.4142 * border_edges + 0.5858 * border_px`)
+/// so diagonal strips are measured at their true perpendicular width:
+/// - Strictly skips dark ink (`luma < 56 && chroma <= 44`), so thin ink lines & stipple dots stay intact.
+/// - Strictly requires high elongation (`perim^2 / (4 * area) >= 7.0`), so round eye glints & dots stay intact.
+/// - Strictly caps thickness at `<= 1.125 * scale_1d` (`<= 4.5 px` at 4×) and area at `<= 35 * orig_scale`,
+///   staying safely below genuine wavy roof hatching (`>= 6.0 px`) and shoe-sole strips (`>= 5.1 px`).
+pub(crate) fn absorb_thin_enclosed_slivers(q: &mut Quantized, w: usize, h: usize) -> usize {
+    let n = w * h;
+    let k = q.palette.len();
+    if n == 0 || q.labels.len() != n || k < 2 {
+        return 0;
+    }
+
+    let orig_scale = (n as f64 / (727.0 * 1024.0)).clamp(0.5, 16.0);
+    let scale_1d = orig_scale.sqrt().clamp(1.0, 4.0);
+    let max_area = (35.0 * orig_scale).round() as usize;
+    let max_thick = 1.125 * scale_1d;
+
+    let is_ink: Vec<bool> = q
+        .palette
+        .iter()
+        .map(|&c| {
+            let luma = 0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64;
+            let chroma = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+            luma < 56.0 && chroma <= 44
+        })
+        .collect();
+
+    let mut visited = vec![false; n];
+    let mut queue = VecDeque::new();
+    let mut comp = Vec::new();
+    let mut absorbed = 0usize;
+
+    for start in 0..n {
+        let lbl = q.labels[start];
+        if visited[start] || lbl == TRANSPARENT || (lbl as usize) >= k || is_ink[lbl as usize] {
+            continue;
+        }
+        visited[start] = true;
+        comp.clear();
+        queue.push_back(start);
+
+        let mut border_counts: HashMap<u16, usize> = HashMap::new();
+        let mut border_edges = 0usize;
+        let mut border_px = 0usize;
+        let mut touches_frame = false;
+
+        while let Some(i) = queue.pop_front() {
+            comp.push(i);
+            let (x, y) = (i % w, i / w);
+            if x == 0 || x + 1 == w || y == 0 || y + 1 == h {
+                touches_frame = true;
+            }
+            let mut out_n = false;
+            let mut out_s = false;
+            let mut out_w = false;
+            let mut out_e = false;
+            let neighbors = [
+                (0u8, (x > 0).then(|| i - 1)),
+                (1u8, (x + 1 < w).then(|| i + 1)),
+                (2u8, (y > 0).then(|| i - w)),
+                (3u8, (y + 1 < h).then(|| i + w)),
+            ];
+            for (dir, nb_opt) in neighbors {
+                let Some(nb) = nb_opt else {
+                    continue;
+                };
+                let nl = q.labels[nb];
+                if nl == lbl {
+                    if !visited[nb] {
+                        visited[nb] = true;
+                        queue.push_back(nb);
+                    }
+                } else {
+                    match dir {
+                        0 => out_w = true,
+                        1 => out_e = true,
+                        2 => out_n = true,
+                        _ => out_s = true,
+                    }
+                    border_edges += 1;
+                    if nl != TRANSPARENT && (nl as usize) < k {
+                        *border_counts.entry(nl).or_insert(0) += 1;
+                    }
+                }
+            }
+            if (out_n && out_s) || (out_w && out_e) {
+                border_px += 2;
+            } else if out_n || out_s || out_w || out_e {
+                border_px += 1;
+            }
+        }
+
+        let area = comp.len();
+        if touches_frame || area == 0 || area > max_area || border_edges == 0 || border_counts.is_empty() {
+            continue;
+        }
+
+        let perim_est = 0.4142 * (border_edges as f64) + 0.5858 * (border_px as f64);
+        if perim_est < 1.0 {
+            continue;
+        }
+        let thick = 2.0 * (area as f64) / perim_est;
+        let elong = (perim_est * perim_est) / (4.0 * area as f64);
+        if thick > max_thick || elong < 7.0 {
+            continue;
+        }
+
+        let total_nb: usize = border_counts.values().sum();
+        if total_nb == 0 {
+            continue;
+        }
+        let mut ink_edges = 0usize;
+        let mut best_ink: Option<(u16, usize)> = None;
+        let mut best_non_ink: Option<(u16, usize)> = None;
+        for (&nl, &cnt) in &border_counts {
+            if is_ink[nl as usize] {
+                ink_edges += cnt;
+                if best_ink.is_none_or(|(_, bc)| cnt > bc) {
+                    best_ink = Some((nl, cnt));
+                }
+            } else if best_non_ink.is_none_or(|(_, bc)| cnt > bc) {
+                best_non_ink = Some((nl, cnt));
+            }
+        }
+
+        // Case 1: Razor-thin sliver trapped inside dark ink (>= 88% ink border, e.g. broken red
+        // splinter jammed into bottom roof border) -> absorb into dark ink.
+        // Case 2: Razor-thin sliver squeezed directly between dark ink and one single adjacent
+        // fill (>= 92% combined border, with >= 25% fill border, e.g. sealed hairline pocket behind
+        // a repaired diagonal outline crack) -> absorb into that fill!
+        let target = if let Some((ink_lbl, _)) = best_ink {
+            if ink_edges * 100 >= total_nb * 88 {
+                Some(ink_lbl)
+            } else if let Some((fill_lbl, fill_cnt)) = best_non_ink {
+                if (ink_edges + fill_cnt) * 100 >= total_nb * 92
+                    && fill_cnt * 100 >= total_nb * 25
+                    && ink_edges * 100 >= total_nb * 20
+                {
+                    Some(fill_lbl)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(dst) = target {
+            for &idx in &comp {
+                q.labels[idx] = dst;
+            }
+            absorbed += 1;
+        }
+    }
+
+    absorbed
+}
+
+/// Re-centers each surviving palette swatch toward the mean of its pure 3×3 interior pixels
+/// in `orig_rgba`, stripping out desaturated/washed-out AA border pixels so flat fills stay
+/// crisp and rich.
+pub(crate) fn recenter_palette_to_rich_interiors(
+    q: &mut Quantized,
+    orig_rgba: &[u8],
+    w: usize,
+    h: usize,
+) {
+    let k = q.palette.len();
+    let n = w * h;
+    if k == 0 || w < 3 || h < 3 || q.labels.len() != n || orig_rgba.len() < n * 4 {
+        return;
+    }
+
+    let mut sum_r = vec![0u64; k];
+    let mut sum_g = vec![0u64; k];
+    let mut sum_b = vec![0u64; k];
+    let mut cnt = vec![0u64; k];
+
+    for y in 1..(h - 1) {
+        let row = y * w;
+        for x in 1..(w - 1) {
+            let i = row + x;
+            let lbl = q.labels[i];
+            if lbl == TRANSPARENT || (lbl as usize) >= k {
+                continue;
+            }
+            if q.labels[i - 1] == lbl
+                && q.labels[i + 1] == lbl
+                && q.labels[i - w] == lbl
+                && q.labels[i + w] == lbl
+                && q.labels[i - w - 1] == lbl
+                && q.labels[i - w + 1] == lbl
+                && q.labels[i + w - 1] == lbl
+                && q.labels[i + w + 1] == lbl
+            {
+                let p = i * 4;
+                let idx = lbl as usize;
+                sum_r[idx] += orig_rgba[p] as u64;
+                sum_g[idx] += orig_rgba[p + 1] as u64;
+                sum_b[idx] += orig_rgba[p + 2] as u64;
+                cnt[idx] += 1;
+            }
+        }
+    }
+
+    for idx in 0..k {
+        if cnt[idx] >= 64 {
+            q.palette[idx] = [
+                (sum_r[idx] / cnt[idx]).min(255) as u8,
+                (sum_g[idx] / cnt[idx]).min(255) as u8,
+                (sum_b[idx] / cnt[idx]).min(255) as u8,
+            ];
+        }
+    }
 }
 
 
@@ -918,6 +1553,204 @@ mod tests {
         assert_eq!(absorbed, 1);
         assert!(!q.labels.contains(&2), "shadowed-blue 'P' counter mis-labeled brown must be absorbed");
         assert_eq!(q.labels[11 * w + 10], 0, "'P' counter pixels must snap to blue hoodie");
+    }
+
+    #[test]
+    fn contrast_aware_denoise_preserves_stippled_dots_but_drops_dirty_specks() {
+        // 40x24 canvas: left half cream (0), right half red roof (1).
+        // 1) Crisp 5x5 (25px) espresso ink dot (2) enclosed in cream -> MUST SURVIVE (min_dot=12).
+        // 2) Tiny 2x2 (4px) dust dot (2) enclosed in cream -> MUST DROP (< 12).
+        // 3) Dirty 5x5 (25px) cream speck (0) enclosed in red roof (luma 123) -> MUST DROP (< 80).
+        // 4) Broken 3x8 (24px) ink splinter (2) sitting on cream<->red border -> MUST DROP (< 80).
+        let (w, h) = (40usize, 24usize);
+        let mut labels = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 20..w {
+                labels[y * w + x] = 1;
+            }
+        }
+        // 1) Crisp stippled dot at x=4..9, y=4..9 (25 px)
+        for y in 4..9 {
+            for x in 4..9 {
+                labels[y * w + x] = 2;
+            }
+        }
+        // 2) Tiny dust dot at x=4..6, y=15..17 (4 px)
+        for y in 15..17 {
+            for x in 4..6 {
+                labels[y * w + x] = 2;
+            }
+        }
+        // 3) Dirty cream speck inside red roof at x=28..33, y=8..13 (25 px)
+        for y in 8..13 {
+            for x in 28..33 {
+                labels[y * w + x] = 0;
+            }
+        }
+        // 4) Edge splinter on cream/red seam at x=19..22, y=14..22 (24 px)
+        for y in 14..22 {
+            for x in 19..22 {
+                labels[y * w + x] = 2;
+            }
+        }
+        let palette = vec![
+            [253, 249, 228], // 0: cream (luma ~248)
+            [233, 83, 42],   // 1: red roof (luma ~123)
+            [36, 15, 15],    // 2: espresso ink (luma ~21)
+        ];
+        let mut orig = vec![0u8; w * h * 4];
+        for (i, &l) in labels.iter().enumerate() {
+            let c = palette[l as usize];
+            orig[i * 4..i * 4 + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+        let mut q = Quantized { labels, palette };
+        let removed = denoise_contrast_aware(&mut q, &orig, w, h, 12, 80);
+        assert_eq!(removed, 3, "dust dot, dirty roof speck, and edge splinter must be removed");
+        assert_eq!(q.labels[6 * w + 6], 2, "crisp stippled ink dot on cream must survive");
+        assert_eq!(q.labels[15 * w + 4], 0, "4px dust dot must be dropped");
+        assert_eq!(q.labels[10 * w + 30], 1, "dirty cream speck inside red roof must be dropped");
+        assert_ne!(q.labels[17 * w + 20], 2, "broken seam splinter must be dropped");
+    }
+
+    #[test]
+    fn snaps_washed_yellow_distortion_on_green_leaf_and_keeps_genuine_yellow() {
+        let (w, h) = (32usize, 24usize);
+        let mut labels = vec![0u16; w * h]; // green leaf
+        let mut orig = vec![0u8; w * h * 4];
+        let palette = vec![
+            [44, 104, 74],   // 0: forest green
+            [253, 201, 105], // 1: warm yellow
+            [253, 237, 216], // 2: cream
+        ];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (rgb, lbl) = if (4..8).contains(&x) && (6..10).contains(&y) {
+                    // Washed-out green [87, 116, 81] mis-labeled yellow (dist_green=45 << dist_yellow=188)
+                    ([87, 116, 81], 1u16)
+                } else if (20..24).contains(&x) && (6..10).contains(&y) {
+                    // Genuine yellow dot [250, 198, 102] inside green -> MUST STAY YELLOW!
+                    ([250, 198, 102], 1u16)
+                } else {
+                    ([44, 104, 74], 0u16)
+                };
+                labels[i] = lbl;
+                orig[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        let mut q = Quantized { labels, palette };
+        let snapped = snap_washed_distorted_regions(&mut q, &orig, w, h);
+        assert_eq!(snapped, 1, "only the washed-out false-yellow patch should snap to green");
+        assert_eq!(q.labels[8 * w + 6], 0, "washed-out green mis-labeled yellow must snap to green");
+        assert_eq!(q.labels[8 * w + 22], 1, "genuine yellow accent must stay yellow");
+    }
+
+    #[test]
+    fn absorbs_faded_pink_grain_inside_pink_pants_but_keeps_blue_shoe_splatter() {
+        let (w, h) = (40usize, 24usize);
+        let mut labels = vec![0u16; w * h];
+        let mut orig = vec![0u8; w * h * 4];
+        let palette = vec![
+            [251, 146, 186], // 0: pink pants (#fb92ba)
+            [252, 237, 216], // 1: cream (#fcedd8)
+            [71, 94, 199],   // 2: cobalt blue shoe (#475ec7)
+            [205, 203, 253], // 3: lavender paint splatter (#cdcbfc)
+        ];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (rgb, lbl) = if (4..12).contains(&x) && (8..14).contains(&y) {
+                    // Faded pastel-pink risograph grain [254, 194, 210] mis-quantized to cream!
+                    ([254, 194, 210], 1u16)
+                } else if x < 20 {
+                    ([251, 146, 186], 0u16)
+                } else if (26..32).contains(&x) && (8..14).contains(&y) {
+                    // High-contrast bright lavender/white splatter [205, 203, 253] on cobalt blue!
+                    ([205, 203, 253], 3u16)
+                } else {
+                    ([71, 94, 199], 2u16)
+                };
+                labels[i] = lbl;
+                orig[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        let mut q = Quantized { labels, palette };
+        let snapped = snap_washed_distorted_regions(&mut q, &orig, w, h);
+        assert_eq!(snapped, 1, "only faded pink grain should be absorbed");
+        assert_eq!(q.labels[10 * w + 8], 0, "faded pink grain must merge cleanly into pink pants");
+        assert_eq!(q.labels[10 * w + 28], 3, "high-contrast splatter on blue shoe must stay intact");
+    }
+
+    #[test]
+    fn absorbs_chalky_red_roof_and_green_vine_noise_spots() {
+        let (w, h) = (40usize, 24usize);
+        let mut labels = vec![0u16; w * h];
+        let mut orig = vec![0u8; w * h * 4];
+        let palette = vec![
+            [223, 80, 41],   // 0: red roof (#df5029)
+            [252, 237, 216], // 1: cream (#fcedd8)
+            [51, 108, 75],   // 2: green vine (#336c4b)
+            [252, 197, 100], // 3: yellow (#fcc564)
+        ];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (rgb, lbl) = if (4..9).contains(&x) && (6..11).contains(&y) {
+                    // Chalky orange-red roof speck [245, 201, 179] mis-quantized to cream!
+                    ([245, 201, 179], 1u16)
+                } else if (12..16).contains(&x) && (6..10).contains(&y) {
+                    // Genuine yellow accent [252, 197, 100] on red roof -> MUST SURVIVE!
+                    ([252, 197, 100], 3u16)
+                } else if x < 20 {
+                    ([223, 80, 41], 0u16)
+                } else if (26..31).contains(&x) && (6..11).contains(&y) {
+                    // Pale sage-olive highlight [183, 194, 134] on green vine mis-quantized to yellow!
+                    ([183, 194, 134], 3u16)
+                } else {
+                    ([51, 108, 75], 2u16)
+                };
+                labels[i] = lbl;
+                orig[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        let mut q = Quantized { labels, palette };
+        let snapped = snap_washed_distorted_regions(&mut q, &orig, w, h);
+        assert_eq!(snapped, 2, "both chalky red-roof speck and pale vine blotch must be absorbed");
+        assert_eq!(q.labels[8 * w + 6], 0, "chalky red-roof speck must merge into red roof");
+        assert_eq!(q.labels[8 * w + 14], 3, "genuine yellow accent on red roof must stay yellow");
+        assert_eq!(q.labels[8 * w + 28], 2, "pale vine highlight must merge into green vine");
+    }
+
+    #[test]
+    fn absorbs_razor_thin_enclosed_sliver_while_preserving_hatching_and_glint() {
+        // 48x32 canvas filled with dark ink (0):
+        // - Razor-thin 1x12 red sliver at y=4, x=6..18 (area=12, perim≈26, thick≈0.92 <= 1.125, elong≈14 >= 7) -> ABSORBED!
+        // - Genuine 3x16 red wavy strip at y=12..15, x=6..22 (area=48, perim≈38, thick≈2.5 > 1.125) -> PRESERVED!
+        // - Round 2x2 white eye glint at y=22..24, x=10..12 (area=4, elong≈4.0 < 7) -> PRESERVED!
+        let (w, h) = (48usize, 32usize);
+        let mut labels = vec![0u16; w * h];
+        for x in 6..18 {
+            labels[4 * w + x] = 1; // razor-thin red sliver
+        }
+        for y in 12..15 {
+            for x in 6..22 {
+                labels[y * w + x] = 1; // real wavy red strip
+            }
+        }
+        for y in 22..24 {
+            for x in 10..12 {
+                labels[y * w + x] = 2; // round white eye glint
+            }
+        }
+        let mut q = Quantized {
+            labels,
+            palette: vec![[40, 22, 18], [223, 80, 41], [252, 237, 216]],
+        };
+        let absorbed = absorb_thin_enclosed_slivers(&mut q, w, h);
+        assert_eq!(absorbed, 1, "only the razor-thin sliver should be absorbed");
+        assert_eq!(q.labels[4 * w + 10], 0, "razor-thin red sliver must merge into dark ink");
+        assert_eq!(q.labels[13 * w + 12], 1, "genuine thicker red hatching strip must survive");
+        assert_eq!(q.labels[22 * w + 10], 2, "round eye glint must survive");
     }
 
 }
