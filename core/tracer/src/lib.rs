@@ -5,7 +5,9 @@
 mod bg;
 mod cleanup;
 mod clipen_autofit;
+mod clipen_blueprint;
 mod clipen_bridge;
+mod clipen_compiler;
 mod font_curves;
 pub mod halftone_kernel;
 pub mod kernel;
@@ -30,11 +32,18 @@ pub use cleanup::{
     select_jaggy_refiner_windows, select_jaggy_refiner_windows_unlocked,
     should_drop_gray_halo_path,
 };
-pub use clipen_autofit::{autofit_clipen_colors, eval_clipen_with_autofit};
+pub use clipen_autofit::{
+    autofit_clipen_colors, autofit_clipen_colors_rect, autofit_clipen_geometry,
+    autofit_clipen_script, eval_clipen_with_autofit,
+};
+pub use clipen_blueprint::{
+    BlueprintRegion, BlueprintShape, ClipenBlueprint, extract_clipen_blueprint,
+};
 pub use clipen_bridge::{
     CLIPEN_PIPE_GBNF, ClipenEvalResult, eval_clipen_dsl, find_clipen_binary,
     shift_clipen_at_coords, validate_clipen_gbnf,
 };
+pub use clipen_compiler::{ClipenCompileConfig, ClipenCompileOutput, compile_rgba_to_clipen};
 pub use vlm_client::{
     CLIPEN_VLM_SYSTEM_PROMPT, CLIPEN_VLM_USER_PROMPT, ClipenPipelineOutput, ClipenVlmConfig,
     DEFAULT_CLIPEN_VLM_URL, isolate_primary_object_rgba, prepare_clipen_artboard_256,

@@ -17,9 +17,11 @@ pub const DEFAULT_CLIPEN_VLM_URL: &str = "http://127.0.0.1:8080/v1/chat/completi
 
 /// Exact system prompt paired with `Qwen3-VL-2B` Clipen-Pipe LoRA v1/v2.
 pub const CLIPEN_VLM_SYSTEM_PROMPT: &str = "You are a precision 2D vector geometry compiler. \
-Given a cropped raster object on an artboard, output ONLY valid Clipen-Pipe v0.6 DSL \
-strictly conforming to clipen_pipe.gbnf: bind helper shapes to identifiers before passing \
-them to union/diff/intersect, use hide() for boolean cutters, and emit no markdown fences or prose.";
+Given a raster object and its measured structural blueprint on an artboard, output ONLY valid Clipen-Pipe v0.6 DSL \
+strictly conforming to clipen_pipe.gbnf: reuse exact coordinates and hex colors from the blueprint, use sketch([...], tol=0.6, closed=true) \
+with stroke(..., align=\"outside\") for organic measured contours, star()|fillet(\"all\", r, shape=\"g2\") for rounded stars, \
+bind helper shapes before union/diff/intersect, use hide() for boolean cutters and show() when deriving visible shapes from hidden masks, \
+and emit no markdown fences or prose.";
 
 /// Exact user prompt paired with `Qwen3-VL-2B` Clipen-Pipe LoRA v1/v2.
 pub const CLIPEN_VLM_USER_PROMPT: &str =
@@ -33,6 +35,8 @@ pub struct ClipenVlmConfig {
     pub clipen_bin: Option<PathBuf>,
     pub isolate_foreground: bool,
     pub enforce_gbnf_grammar: bool,
+    pub inject_blueprint: bool,
+    pub autofit_geometry: bool,
     pub max_tokens: u32,
     pub timeout_secs: u64,
 }
@@ -53,6 +57,8 @@ impl Default for ClipenVlmConfig {
             clipen_bin: None,
             isolate_foreground: true,
             enforce_gbnf_grammar: true,
+            inject_blueprint: true,
+            autofit_geometry: true,
             max_tokens: 640,
             timeout_secs: 120,
         }
@@ -294,13 +300,39 @@ pub fn run_clipen_vlm_pipeline(
         rgba.to_vec()
     };
     let rgb256 = prepare_clipen_artboard_256(&working_rgba, width, height);
+    let working_rgba_256 = rgb_to_rgba_opaque(&rgb256);
     let png_bytes = encode_rgb_png(&rgb256, 256, 256);
     let data_uri = format!("data:image/png;base64,{}", base64_encode(&png_bytes));
 
-    let raw_reply = post_local_vlm_chat(cfg, &data_uri)?;
+    let user_prompt = if cfg.inject_blueprint {
+        let bp = crate::clipen_blueprint::extract_clipen_blueprint(
+            &working_rgba_256,
+            256,
+            256,
+            256.0,
+            256.0,
+            10,
+            32,
+        );
+        format!("{CLIPEN_VLM_USER_PROMPT}\n\n{}", bp.to_prompt_text())
+    } else {
+        CLIPEN_VLM_USER_PROMPT.to_string()
+    };
+
+    let raw_reply = post_local_vlm_chat(cfg, &data_uri, &user_prompt)?;
     let raw_dsl = strip_markdown_fences(&raw_reply);
-    let working_rgba_256 = rgb_to_rgba_opaque(&rgb256);
-    let dsl_code = crate::clipen_autofit::autofit_clipen_colors(&raw_dsl, &working_rgba_256, 256, 256, 256.0);
+    let dsl_code = if cfg.autofit_geometry {
+        crate::clipen_autofit::autofit_clipen_script(
+            &raw_dsl,
+            &working_rgba_256,
+            256,
+            256,
+            256.0,
+            256.0,
+        )
+    } else {
+        crate::clipen_autofit::autofit_clipen_colors(&raw_dsl, &working_rgba_256, 256, 256, 256.0)
+    };
 
     let out_w = width.max(256);
     let out_h = height.max(256);
@@ -350,7 +382,11 @@ pub fn strip_markdown_fences(raw: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
-fn post_local_vlm_chat(cfg: &ClipenVlmConfig, data_uri: &str) -> Result<String, String> {
+fn post_local_vlm_chat(
+    cfg: &ClipenVlmConfig,
+    data_uri: &str,
+    user_prompt: &str,
+) -> Result<String, String> {
     let (host, port, path) = parse_http_url(&cfg.endpoint_url)?;
     let addr: SocketAddr = format!("{host}:{port}")
         .to_socket_addrs()
@@ -368,7 +404,7 @@ fn post_local_vlm_chat(cfg: &ClipenVlmConfig, data_uri: &str) -> Result<String, 
     let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
-    let body = build_chat_request_json(cfg, data_uri);
+    let body = build_chat_request_json(cfg, data_uri, user_prompt);
     let req = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host}:{port}\r\n\
@@ -431,7 +467,7 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, path.to_string()))
 }
 
-fn build_chat_request_json(cfg: &ClipenVlmConfig, data_uri: &str) -> String {
+fn build_chat_request_json(cfg: &ClipenVlmConfig, data_uri: &str, user_prompt: &str) -> String {
     let grammar_field = if cfg.enforce_gbnf_grammar {
         format!(",\"grammar\":\"{}\"", json_escape(CLIPEN_PIPE_GBNF))
     } else {
@@ -449,7 +485,7 @@ fn build_chat_request_json(cfg: &ClipenVlmConfig, data_uri: &str) -> String {
         grammar_field,
         json_escape(CLIPEN_VLM_SYSTEM_PROMPT),
         json_escape(data_uri),
-        json_escape(CLIPEN_VLM_USER_PROMPT),
+        json_escape(user_prompt),
     )
 }
 
