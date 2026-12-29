@@ -332,6 +332,37 @@ fn recognise_inner(sp: &SubPath, hard: bool, rapikan: f64, relax: Option<Relax>)
         };
         return Some(if sides == 4 { square } else { shape });
     }
+
+    // Compact small-dot restoration (when `rapikan >= 25`): turns lumpy raster-traced
+    // polka/stipple/splatter dots (`size <= 54 px`) into crisp analytical circles or
+    // smooth ellipses, while strictly rejecting irregular shapes (crescents, V-splashes,
+    // stars, sharp polygons).
+    if rapikan >= 25.0 && size <= 54.0 && ry > 2.0 && rx / ry <= 1.85 {
+        let perim: f64 = (0..n).map(|i| pts[i].distance(pts[(i + 1) % n])).sum();
+        let circularity = if perim > 1e-6 { 4.0 * std::f64::consts::PI * area / (perim * perim) } else { 0.0 };
+        if circularity >= 0.72 {
+            let mut sum_sq = 0.0;
+            let mut max_rel = 0.0f64;
+            for &p in &pts {
+                let (x, y) = local(p, axis);
+                let rel = ((x / rx).hypot(y / ry) - 1.0).abs();
+                sum_sq += rel * rel;
+                max_rel = max_rel.max(rel);
+            }
+            let rms_rel = (sum_sq / n as f64).sqrt();
+            if rms_rel <= 0.16 && max_rel <= 0.34 {
+                let snap_circle = (rx / ry) <= 1.32;
+                let (out_rx, out_ry, rot) = if snap_circle {
+                    let r = (rx * ry).sqrt();
+                    (r, r, 0.0)
+                } else {
+                    (rx, ry, axis.to_degrees())
+                };
+                return Some(TracedShape::Ellipse { center: c, rx: out_rx, ry: out_ry, rotation: rot });
+            }
+        }
+    }
+
     None
 }
 
@@ -399,5 +430,43 @@ mod tests {
         let mut bad = shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 20.0)).subpaths[0].clone();
         bad.anchors[1].p.x = f64::NAN;
         assert_eq!(recognise(&bad, false), None);
+    }
+
+    #[test]
+    fn compact_lumpy_dot_restores_to_circle_while_v_splatter_stays_freeform() {
+        // Lumpy 24px dot with ~12% radial bumps -> must restore to a true circle at rapikan=40.
+        let mut pts = Vec::new();
+        for i in 0..16 {
+            let a = (i as f64) * std::f64::consts::TAU / 16.0;
+            let bump = match i % 4 {
+                0 => 1.12,
+                1 => 0.90,
+                2 => 1.07,
+                _ => 0.93,
+            };
+            let r = 11.0 * bump;
+            pts.push(Point::new(50.0 + r * a.cos(), 50.0 + r * a.sin()));
+        }
+        let lumpy = SubPath::polyline(&pts, true);
+        match recognise_with_rapikan(&lumpy, true, 40.0) {
+            Some(TracedShape::Ellipse { rx, ry, rotation, .. }) => {
+                assert!((rx - ry).abs() < 1e-6 && rotation == 0.0, "expected circle, got rx={rx} ry={ry} rot={rotation}");
+                assert!((rx - 11.0).abs() < 1.5, "expected radius ~11, got {rx}");
+            }
+            other => panic!("expected restored circle, got {other:?}"),
+        }
+        // Irregular V-shaped paint splatter -> must NOT become a circle.
+        let v_splat = SubPath::polyline(
+            &[
+                Point::new(10.0, 10.0),
+                Point::new(26.0, 10.0),
+                Point::new(20.0, 18.0),
+                Point::new(28.0, 28.0),
+                Point::new(16.0, 22.0),
+                Point::new(8.0, 26.0),
+            ],
+            true,
+        );
+        assert_eq!(recognise_with_rapikan(&v_splat, true, 40.0), None);
     }
 }

@@ -107,12 +107,17 @@ impl ModelKind {
                 "span_art_2x.onnx",
             ],
             ModelKind::Upscale4xExternal => &[
+                "upscayl-digital-art-4x.onnx",
+                "4x-ClearRealityV1.onnx",
+                "4x-ClearRealityV1-fp32-opset17.onnx",
                 "RealESRGAN_x4plus_anime_6B_fp16.onnx",
                 "RealESRGAN_x4plus_anime_6B.onnx",
                 "realesr-animevideov3_x4_fp16.onnx",
                 "realesr-animevideov3_x4.onnx",
             ],
             ModelKind::SpanPhoto => &[
+                "2xNomosUni_compact.onnx",
+                "2xNomosUni_compact_otf_medium.onnx",
                 "2x_NomosUni_span_multijpg_fp16.onnx",
                 "2x_NomosUni_span_multijpg.onnx",
                 "2x_NomosUni_compact_otf_fp16.onnx",
@@ -167,6 +172,8 @@ impl ModelKind {
                 "storia_font_classify.onnx",
             ],
             ModelKind::RemoveBg => &[
+                "rmbg14_int8.onnx",
+                "rmbg-1.4.onnx",
                 "birefnet_lite_fp16.onnx",
                 "birefnet_lite.onnx",
                 "birefnet_general_fp16.onnx",
