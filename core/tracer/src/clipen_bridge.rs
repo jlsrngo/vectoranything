@@ -65,8 +65,12 @@ pub fn validate_clipen_gbnf(code: &str) -> Result<(), String> {
             line
         };
 
-        for stage in split_top_level_pipes(rhs) {
+        let stages = split_top_level_pipes(rhs);
+        for (stage_idx, stage) in stages.iter().enumerate() {
             let st = stage.trim();
+            if stage_idx == 0 && stages.len() > 1 && is_valid_ident(st) {
+                continue;
+            }
             let Some(open) = st.find('(') else {
                 return Err(format!("Baris {}: stage tanpa `(`: `{st}`", line_no + 1));
             };

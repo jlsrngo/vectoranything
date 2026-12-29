@@ -9,7 +9,7 @@ stmt        ::= directive | binding | pipeline
 
 directive   ::= ("artboard" | "coords" | "origin" | "units" | "seed" | "layer" | "swatch") "(" ws arg-list? ws ")"
 binding     ::= ident ws "=" ws pipeline
-pipeline    ::= stage-call (ws "|" ws stage-call)*
+pipeline    ::= (stage-call | ident) (ws "|" ws stage-call)*
 
 stage-call  ::= stage-name "(" ws arg-list? ws ")"
 stage-name  ::= "line" | "line_tan" | "line_perp" | "polyline"
@@ -18,7 +18,7 @@ stage-name  ::= "line" | "line_tan" | "line_perp" | "polyline"
               | "poly" | "poly_edge" | "star"
               | "circle" | "circle_3pt" | "circle_tan"
               | "arc" | "arc_3pt" | "arc_cont" | "arc_tan"
-              | "ellipse" | "ellipse_corners" | "conic" | "spiral" | "gear"
+              | "ellipse" | "ellipse_corners" | "conic" | "spiral" | "gear" | "slot"
               | "text" | "text_on_path" | "text_to_outlines" | "dim_linear" | "load"
               | "union" | "diff" | "minus_back" | "intersect" | "xor" | "merge" | "crop" | "outline_edges"
               | "trim" | "extend" | "join" | "separate" | "rebuild"
@@ -28,7 +28,8 @@ stage-name  ::= "line" | "line_tan" | "line_perp" | "polyline"
               | "brush_calligraphic" | "brush_art" | "brush_scatter" | "scribble" | "transform_each" | "tweak"
               | "move" | "rot" | "scale" | "mirror" | "align"
               | "simplify" | "smooth" | "pucker_bloat" | "zig_zag" | "roughen"
-              | "fill" | "add_fill" | "stroke" | "add_stroke" | "opacity" | "blend_mode" | "clip" | "mask" | "hatch" | "layer"
+              | "fill" | "no_fill" | "add_fill" | "stroke" | "no_stroke" | "add_stroke"
+              | "opacity" | "blend_mode" | "clip" | "mask" | "hatch" | "layer" | "hide" | "show"
               | "clearance" | "area" | "length" | "bbox"
               | ident
 
