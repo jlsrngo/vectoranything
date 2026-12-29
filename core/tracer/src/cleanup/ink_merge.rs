@@ -122,13 +122,157 @@ pub(crate) fn surviving_swatches(q: &Quantized) -> Vec<[u8; 3]> {
     idxs.into_iter().map(|i| q.palette[i]).collect()
 }
 
-/// Merges very small residual swatches (share `<= 0.8%` of opaque pixels, e.g. `#700411`
-/// along a red↔black circle edge) into their touching neighbors **only** if the swatch
-/// color is either:
-/// 1. a linear blend lying tightly along the RGB segment between two touching neighbors, or
-/// 2. closely similar (`rgb_dist <= 45.0`) to a touching neighbor.
+/// Welds split dark-ink outline swatches (e.g. `#180a0c` + `#3c1a15` + `#49251c` along warm
+/// espresso/charcoal outlines) into a single unified ink swatch when they are close in RGB
+/// (`<= 58`) AND directly touch the active ink swatch along a meaningful share of their border.
+/// Runs iteratively so chained rim swatches weld cleanly after the inner rim merges.
 ///
-/// True neutral black ink (`luma < 24 && chroma <= 18`) and genuinely distinct small accents
+/// Chromatic dark fills (such as dark navy, dark green, or saturated maroon) fail the RGB
+/// distance / chroma / border-adjacency checks and remain strictly separate.
+pub(crate) fn merge_split_dark_ink_outlines(q: &mut Quantized, w: usize, h: usize) -> usize {
+    let k = q.palette.len();
+    let n = w * h;
+    if k < 3 || n == 0 || q.labels.len() != n {
+        return 0;
+    }
+
+    let mut counts = vec![0usize; k];
+    for &l in &q.labels {
+        if l != TRANSPARENT && (l as usize) < k {
+            counts[l as usize] += 1;
+        }
+    }
+
+    let luma = |c: [u8; 3]| -> f64 { 0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64 };
+    let chroma = |c: [u8; 3]| -> u8 { c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]) };
+    let to_f64 = |c: [u8; 3]| -> [f64; 3] { [c[0] as f64, c[1] as f64, c[2] as f64] };
+
+    // Anchor on the darkest low-chroma ink swatch (neutral black or deep espresso).
+    let Some(ink_idx) = (0..k)
+        .filter(|&i| counts[i] > 0 && luma(q.palette[i]) < 34.0 && chroma(q.palette[i]) <= 32)
+        .min_by(|&a, &b| {
+            luma(q.palette[a])
+                .partial_cmp(&luma(q.palette[b]))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    else {
+        return 0;
+    };
+
+    let ink_lbl = ink_idx as u16;
+    let mut merged = 0usize;
+    let mut sum_r = q.palette[ink_idx][0] as u64 * counts[ink_idx] as u64;
+    let mut sum_g = q.palette[ink_idx][1] as u64 * counts[ink_idx] as u64;
+    let mut sum_b = q.palette[ink_idx][2] as u64 * counts[ink_idx] as u64;
+    let mut total_ink = counts[ink_idx] as u64;
+
+    for _pass in 0..4 {
+        let cur_ink = if total_ink > 0 {
+            [
+                (sum_r / total_ink) as f64,
+                (sum_g / total_ink) as f64,
+                (sum_b / total_ink) as f64,
+            ]
+        } else {
+            to_f64(q.palette[ink_idx])
+        };
+
+        let mut cands: Vec<(usize, f64)> = (0..k)
+            .filter_map(|i| {
+                if i == ink_idx || counts[i] == 0 {
+                    return None;
+                }
+                let c = q.palette[i];
+                if luma(c) > 60.0 || chroma(c) > 50 {
+                    return None;
+                }
+                let dist = rgb_dist(to_f64(c), cur_ink);
+                (dist <= 58.0).then_some((i, dist))
+            })
+            .collect();
+        if cands.is_empty() {
+            break;
+        }
+        cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+        let mut pass_merged = 0usize;
+        for (ci, dist) in cands {
+            if counts[ci] == 0 {
+                continue;
+            }
+            let lbl = ci as u16;
+            let mut touch_ink = 0usize;
+            let mut touch_other = 0usize;
+            for y in 0..h {
+                let row = y * w;
+                for x in 0..w {
+                    let i = row + x;
+                    if q.labels[i] != lbl {
+                        continue;
+                    }
+                    for nb in [
+                        (x > 0).then(|| i - 1),
+                        (x + 1 < w).then(|| i + 1),
+                        (y > 0).then(|| i - w),
+                        (y + 1 < h).then(|| i + w),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let nl = q.labels[nb];
+                        if nl == lbl || nl == TRANSPARENT {
+                            continue;
+                        }
+                        if nl == ink_lbl {
+                            touch_ink += 1;
+                        } else {
+                            touch_other += 1;
+                        }
+                    }
+                }
+            }
+            let total_border = touch_ink + touch_other;
+            if total_border == 0 {
+                continue;
+            }
+            let ink_share = touch_ink as f64 / total_border as f64;
+            let min_share = if dist <= 48.0 { 0.16 } else { 0.22 };
+            if ink_share >= min_share {
+                for l in &mut q.labels {
+                    if *l == lbl {
+                        *l = ink_lbl;
+                    }
+                }
+                sum_r += q.palette[ci][0] as u64 * counts[ci] as u64;
+                sum_g += q.palette[ci][1] as u64 * counts[ci] as u64;
+                sum_b += q.palette[ci][2] as u64 * counts[ci] as u64;
+                total_ink += counts[ci] as u64;
+                counts[ink_idx] += counts[ci];
+                counts[ci] = 0;
+                merged += 1;
+                pass_merged += 1;
+            }
+        }
+        if pass_merged == 0 {
+            break;
+        }
+    }
+
+    if merged > 0 && total_ink > 0 {
+        q.palette[ink_idx] = [
+            (sum_r / total_ink).min(255) as u8,
+            (sum_g / total_ink).min(255) as u8,
+            (sum_b / total_ink).min(255) as u8,
+        ];
+    }
+    merged
+}
+
+/// Merges very small residual swatches (share `<= 0.8%` for similar colors, or `<= 2.5%`
+/// for tight linear-segment AA blend halos like `#700411` or `#e2cfbd` along ink↔fill edges)
+/// into their touching neighbors.
+///
+/// True dark ink (`luma < 34 && chroma <= 32`) and genuinely distinct small accents
 /// (such as a bright blue eye or yellow sparkle) are strictly preserved.
 pub(crate) fn merge_tiny_fringe_swatches(
     q: &mut Quantized,
@@ -163,11 +307,13 @@ pub(crate) fn merge_tiny_fringe_swatches(
     let chroma = |c: [u8; 3]| -> u8 { c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]) };
     let to_f64 = |c: [u8; 3]| -> [f64; 3] { [c[0] as f64, c[1] as f64, c[2] as f64] };
 
-    // Sort tiny candidate swatches ascending by pixel count.
+    // Sort candidate fringe swatches ascending by pixel count.
     let mut candidates: Vec<usize> = (0..k)
         .filter(|&i| {
             let c = counts[i];
-            c > 0 && (c as f64) <= (total_opaque as f64) * 0.008 && !(luma(q.palette[i]) < 24.0 && chroma(q.palette[i]) <= 18)
+            c > 0
+                && (c as f64) <= (total_opaque as f64) * 0.025
+                && !(luma(q.palette[i]) < 34.0 && chroma(q.palette[i]) <= 32)
         })
         .collect();
     candidates.sort_by_key(|&i| counts[i]);
@@ -177,6 +323,7 @@ pub(crate) fn merge_tiny_fringe_swatches(
         if active_count <= 2 || counts[ci] == 0 {
             continue;
         }
+        let share = counts[ci] as f64 / total_opaque as f64;
         let lbl = ci as u16;
         let mut border: HashMap<u16, usize> = HashMap::new();
         let mut pixels = Vec::with_capacity(counts[ci]);
@@ -209,8 +356,10 @@ pub(crate) fn merge_tiny_fringe_swatches(
         let top = nbrs.len().min(6);
         let c_self = to_f64(q.palette[ci]);
 
-        // Condition 1: tight linear blend between two touching neighbors (e.g. #700411 between red and black).
+        // Condition 1: tight linear blend between two touching neighbors (e.g. #700411 or #e2cfbd).
         let mut best_pair: Option<(u16, u16, f64)> = None;
+        let max_off = if share <= 0.008 { 34.0 } else { 22.0 };
+        let max_ratio = if share <= 0.008 { 0.24 } else { 0.15 };
         for i in 0..top {
             for j in (i + 1)..top {
                 let (a, b) = (nbrs[i].0, nbrs[j].0);
@@ -221,7 +370,7 @@ pub(crate) fn merge_tiny_fringe_swatches(
                 }
                 if let Some(off) = segment_offset(c_self, ca, cb, seg_len) {
                     let ratio = off / seg_len;
-                    if off <= 34.0 && ratio <= 0.24 && best_pair.is_none_or(|(_, _, br)| ratio < br) {
+                    if off <= max_off && ratio <= max_ratio && best_pair.is_none_or(|(_, _, br)| ratio < br) {
                         best_pair = Some((a, b, ratio));
                     }
                 }
@@ -251,21 +400,23 @@ pub(crate) fn merge_tiny_fringe_swatches(
             continue;
         }
 
-        // Condition 2: closely similar to a touching neighbor.
-        if let Some((best_nb, _best_dist)) = nbrs
-            .iter()
-            .take(top)
-            .map(|&(nl, _)| (nl, rgb_dist(c_self, to_f64(q.palette[nl as usize]))))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .filter(|&(_, d)| d <= 45.0)
-        {
-            for idx in pixels {
-                q.labels[idx] = best_nb;
+        // Condition 2: closely similar to a touching neighbor (strictly <= 0.8% share).
+        if share <= 0.008 {
+            if let Some((best_nb, _best_dist)) = nbrs
+                .iter()
+                .take(top)
+                .map(|&(nl, _)| (nl, rgb_dist(c_self, to_f64(q.palette[nl as usize]))))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|&(_, d)| d <= 45.0)
+            {
+                for idx in pixels {
+                    q.labels[idx] = best_nb;
+                }
+                counts[best_nb as usize] += counts[ci];
+                counts[ci] = 0;
+                active_count -= 1;
+                merged += 1;
             }
-            counts[best_nb as usize] += counts[ci];
-            counts[ci] = 0;
-            active_count -= 1;
-            merged += 1;
         }
     }
 
@@ -370,5 +521,70 @@ mod tests {
         assert_eq!(merged, 1, "only #262524 charcoal should merge into #020203");
         assert!(!q.labels.contains(&1), "#262524 must merge into #020203");
         assert!(q.labels.contains(&2), "larger #3d3d3d dark gray must remain separate");
+    }
+
+    #[test]
+    fn welds_split_espresso_ink_outlines_while_preserving_dark_navy() {
+        let (w, h) = (32usize, 32usize);
+        let mut labels = vec![3u16; w * h]; // cream fill
+        // Draw a 4px horizontal espresso outline split into #180a0c core (0) + #3c1a15 rim (1)
+        for x in 2..30 {
+            labels[10 * w + x] = 0;
+            labels[11 * w + x] = 0;
+            labels[12 * w + x] = 1; // directly touches core along the whole stroke
+        }
+        // Separate dark navy fill block (2) far from ink
+        for y in 20..28 {
+            for x in 10..22 {
+                labels[y * w + x] = 2;
+            }
+        }
+        let mut q = Quantized {
+            labels,
+            palette: vec![
+                [24, 10, 12],    // 0: #180a0c dark espresso core
+                [60, 26, 21],    // 1: #3c1a15 espresso outline rim (chroma 39)
+                [18, 36, 78],    // 2: #12244e dark navy fill (chroma 60, dist 71)
+                [252, 244, 224], // 3: cream fill
+            ],
+        };
+        let merged = merge_split_dark_ink_outlines(&mut q, w, h);
+        assert_eq!(merged, 1, "espresso rim #3c1a15 must weld into core #180a0c");
+        assert!(!q.labels.contains(&1), "split espresso rim must be welded");
+        assert!(q.labels.contains(&2), "dark navy block must remain separate");
+    }
+
+    #[test]
+    fn welds_chained_espresso_rim_swatches_iteratively() {
+        let (w, h) = (32usize, 32usize);
+        let mut labels = vec![4u16; w * h]; // cream fill
+        // Core #180a0c (0), inner rim #3c1a15 (1), outer rim #49251c (2, dist 58.2 from #180a0c
+        // but only 44.5 from merged #240f0f), and separate dark red fill #6e1b18 (3, chroma 86).
+        for x in 2..30 {
+            labels[10 * w + x] = 0;
+            labels[11 * w + x] = 0;
+            labels[12 * w + x] = 1;
+            labels[13 * w + x] = 2;
+        }
+        for y in 20..28 {
+            for x in 8..24 {
+                labels[y * w + x] = 3;
+            }
+        }
+        let mut q = Quantized {
+            labels,
+            palette: vec![
+                [24, 10, 12],    // 0: #180a0c
+                [60, 26, 21],    // 1: #3c1a15
+                [73, 37, 28],    // 2: #49251c
+                [110, 27, 24],   // 3: #6e1b18 saturated dark red
+                [252, 244, 224], // 4: cream
+            ],
+        };
+        let merged = merge_split_dark_ink_outlines(&mut q, w, h);
+        assert_eq!(merged, 2, "both inner and outer espresso rims must weld iteratively");
+        assert!(!q.labels.contains(&1));
+        assert!(!q.labels.contains(&2));
+        assert!(q.labels.contains(&3), "saturated dark red fill must remain separate");
     }
 }

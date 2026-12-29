@@ -83,7 +83,7 @@ pub(crate) fn consolidate_quantized_by_dark_walls(
             continue;
         }
         let c = q.palette[l as usize];
-        wall[i] = luma(c) < 52.0 && chroma(c) <= 28;
+        wall[i] = luma(c) < 56.0 && chroma(c) <= 44;
     }
     consolidate_quantized_regions(q, &wall, w, h, false, merge)
 }
