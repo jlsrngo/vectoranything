@@ -244,12 +244,12 @@ impl Preset {
                 palette: None,
             },
             Preset::Ilustrasi => TraceOptions {
-                hierarchy: HierarchyMode::Stacked,
+                hierarchy: HierarchyMode::Cutout,
                 curve_mode: CurveMode::Spline,
                 clustering: ClusteringMode::Watershed,
                 watershed_detail: 60,
-                filter_speckle: 10,
-                simplify: 1.2,
+                filter_speckle: 14,
+                simplify: 2.2,
                 optimize: 2,
                 palette: None,
             },
@@ -524,6 +524,7 @@ pub fn to_trace_params_with_options(
             || (s.mode == UiMode::Bw && s.smoothing < 45)
             || (s.mode == UiMode::Color && s.smoothing >= 20),
         shapes: !use_strokes && opts.optimize >= 1,
+        smart_shapes: !use_strokes && opts.optimize >= 1 && s.rapikan >= 20,
         auto_grouping: true,
         gradients: s.gradients && s.mode != UiMode::Bw && !try_logo_mode,
         fills: true,
@@ -653,6 +654,11 @@ fn trace_rgba_inner(
 
     let raster = Raster::new(width, height, data).map_err(format_trace_error)?;
     let mut params = to_trace_params_with_options(eff, try_logo, opts);
+    // On high-resolution (2x/4x upscaled, >= 2000px) color art, loosen curve fitting gently so
+    // shared Bézier edges stay silky smooth with minimal anchor points instead of chasing sub-pixel steps.
+    if width.max(height) >= 2000 && eff.mode == UiMode::Color && opts.optimize >= 1 && eff.rapikan >= 25 {
+        params.paths = (params.paths - 12.0).max(28.0);
+    }
     if bg_removed_by_trace {
         params.ignore_white = true;
         params.ignore_background = true;
@@ -685,8 +691,19 @@ fn trace_rgba_inner(
         return Err("Tidak ada bentuk yang bisa dijiplak. Coba naikkan detail atau ubah ambang.".to_string());
     }
 
-    let mut out = svg::serialize(&result, width, height, transparent || (eff.mode == UiMode::Bw && eff.remove_bg));
-    if eff.rapikan >= 15 && eff.mode != UiMode::Gray {
+    let seams = trace::seam_fills(&result.paths, &params, (width, height));
+    let mut out = svg::serialize_with_seams(
+        &result,
+        seams.as_ref(),
+        width,
+        height,
+        transparent || (eff.mode == UiMode::Bw && eff.remove_bg),
+    );
+    // For Stacked/Overlapping traces, run SVG geometry straightening, thorn shaving, and
+    // color consolidation. For Abutting shared-seam traces, `core/trace` already fitted
+    // shared boundary segments jointly (paired with `SeamFills` under-strokes), so avoid
+    // per-path independent curve rewriting that could reopen hairline gaps.
+    if seams.is_none() && eff.rapikan >= 15 && eff.mode != UiMode::Gray {
         let scale = (width.max(height) as f64 / 1200.0).clamp(0.75, 2.5);
         let post_cfg = cleanup::SvgPostConfig {
             corner_angle_deg: 36.0,
@@ -905,23 +922,44 @@ fn clean_for_trace(
     let (w, h) = (raster.width as usize, raster.height as usize);
     let mut q = trace::quantize(raster, params);
     let initial_labels = q.labels.clone();
-    let merged = cleanup::merge_dirty_ink_and_twin_swatches(&mut q);
+    let merged = cleanup::merge_dirty_ink_and_twin_swatches(&mut q)
+        + cleanup::merge_split_dark_ink_outlines(&mut q, w, h);
     let reg_merged = if skip_dark_wall_merge {
         0
     } else {
         cleanup::consolidate_quantized_by_dark_walls(&mut q, w, h, color_merge)
     };
+    let base_noise = params.noise as usize;
+    let res_noise_scale = ((w * h) as f64 / (900.0 * 900.0)).clamp(1.0, 10.5);
+    let denoise_px = (params.noise as f64 * res_noise_scale).round() as usize;
     let a1 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
     let c1 = cleanup::absorb_enclosed_counter_false_hues(&mut q, &raster.rgba, w, h);
-    trace::denoise(&mut q.labels, w, h, params.noise as usize);
+    cleanup::denoise_contrast_aware(&mut q, &raster.rgba, w, h, base_noise, denoise_px);
     let a2 = cleanup::absorb_slivers_and_false_hues(&mut q, &raster.rgba, w, h);
     let c2 = cleanup::absorb_enclosed_counter_false_hues(&mut q, &raster.rgba, w, h);
-    trace::denoise(&mut q.labels, w, h, params.noise as usize);
-    let tiny_merged = if color_merge != ColorMerge::Ringan {
+    cleanup::denoise_contrast_aware(&mut q, &raster.rgba, w, h, base_noise, denoise_px);
+    let mut tiny_merged = if color_merge != ColorMerge::Ringan {
         cleanup::merge_tiny_fringe_swatches(&mut q, &raster.rgba, w, h)
     } else {
         0
     };
+    if tiny_merged > 0 {
+        tiny_merged += cleanup::merge_split_dark_ink_outlines(&mut q, w, h);
+    }
+    let s1 = cleanup::snap_washed_distorted_regions(&mut q, &raster.rgba, w, h);
+    cleanup::denoise_contrast_aware(&mut q, &raster.rgba, w, h, base_noise, denoise_px);
+    let gaps_closed = if params.rapikan >= 20.0 {
+        cleanup::close_ink_outline_breaks(&mut q, w, h)
+    } else {
+        0
+    };
+    let s2 = cleanup::snap_washed_distorted_regions(&mut q, &raster.rgba, w, h);
+    let thin_slivers = if params.rapikan >= 20.0 {
+        cleanup::absorb_thin_enclosed_slivers(&mut q, w, h)
+    } else {
+        0
+    };
+    cleanup::denoise_contrast_aware(&mut q, &raster.rgba, w, h, base_noise, denoise_px);
     let despiked = if params.rapikan >= 20.0 {
         cleanup::despike_labels_topology_safe(&mut q.labels, w, h, 3)
     } else if params.rapikan >= 15.0 || color_merge != ColorMerge::Ringan {
@@ -929,6 +967,11 @@ fn clean_for_trace(
     } else {
         0
     };
+
+    let flat_interiors = !params.gradients;
+    if flat_interiors {
+        cleanup::recenter_palette_to_rich_interiors(&mut q, &raster.rgba, w, h);
+    }
 
     if merged + tiny_merged > 0 {
         let swatches = cleanup::surviving_swatches(&q);
@@ -939,8 +982,10 @@ fn clean_for_trace(
         }
     }
 
-    let flat_interiors = !params.gradients;
-    if !flat_interiors && merged + tiny_merged + reg_merged + a1 + a2 + c1 + c2 + despiked == 0 {
+    if !flat_interiors
+        && merged + tiny_merged + reg_merged + a1 + a2 + c1 + c2 + gaps_closed + s1 + s2 + thin_slivers + despiked
+            == 0
+    {
         return None;
     }
     let cleaned_rgba =

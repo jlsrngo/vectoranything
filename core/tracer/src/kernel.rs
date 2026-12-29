@@ -166,21 +166,69 @@ pub fn trace_with_kernel(
 
     if cfg.normalize_paper_bg {
         if let Some(fg) = perception.fg_mask.filter(|m| m.len() == n_px) {
+            // Estimate outer paper background color from border pixels marked background (`fg < 96`)
+            // so warm cream/vintage paper (e.g. RGB(251,238,218), chroma ~33) is cleaned cleanly
+            // while dark ink or vibrant text missed by the mask stays protected.
+            let mut br_sum = 0u64;
+            let mut bg_sum = 0u64;
+            let mut bb_sum = 0u64;
+            let mut b_cnt = 0u64;
+            let border_band = 6usize.min(w.min(h) / 4).max(1);
+            for y in 0..h {
+                for x in 0..w {
+                    if y >= border_band && y + border_band < h && x >= border_band && x + border_band < w {
+                        continue;
+                    }
+                    let idx = y * w + x;
+                    if fg[idx] < 96 {
+                        let p = idx * 4;
+                        if work[p + 3] >= 128 {
+                            let (lum, chr) = luma_chroma(work[p], work[p + 1], work[p + 2]);
+                            if lum >= 195.0 && chr <= 52 {
+                                br_sum += work[p] as u64;
+                                bg_sum += work[p + 1] as u64;
+                                bb_sum += work[p + 2] as u64;
+                                b_cnt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let border_paper = (b_cnt >= 16).then(|| {
+                (
+                    (br_sum / b_cnt) as i32,
+                    (bg_sum / b_cnt) as i32,
+                    (bb_sum / b_cnt) as i32,
+                )
+            });
+
             for i in 0..n_px {
                 if fg[i] < 96 {
                     let p = i * 4;
                     if work[p + 3] != 0 {
                         // Safety gate: never erase ink/colored text or logos (e.g. phone numbers / checkerboards)
                         // that a salient-object mask might miss. Only drop pixels that actually look like paper/bg.
-                        let (lum, chr) = luma_chroma(work[p], work[p + 1], work[p + 2]);
-                        if lum >= 200.0 && chr <= 28 {
+                        let (r, g, b) = (work[p], work[p + 1], work[p + 2]);
+                        let (lum, chr) = luma_chroma(r, g, b);
+                        let is_neutral_paper = lum >= 200.0 && chr <= 28;
+                        let is_warm_border_paper = border_paper.is_some_and(|(pr, pg, pb)| {
+                            lum >= 195.0
+                                && chr <= 52
+                                && (r as i32 - pr).abs()
+                                    .max((g as i32 - pg).abs())
+                                    .max((b as i32 - pb).abs())
+                                    <= 32
+                        });
+                        if is_neutral_paper || is_warm_border_paper {
                             work[p + 3] = 0;
                             paper_pixels_cleaned += 1;
                         }
                     }
                 }
             }
-            bg_already_transparent = true;
+            if paper_pixels_cleaned > 0 {
+                bg_already_transparent = true;
+            }
         } else if let Some(cls) = perception.region_classes.filter(|c| c.len() == n_px) {
             for i in 0..n_px {
                 if cls[i] == RegionKind::BgPaper as u8 {

@@ -121,14 +121,24 @@ fn parse_numbers(s: &str) -> Vec<f64> {
     out
 }
 
-fn estimate_element_center_and_points(el: &str) -> (Option<(f64, f64)>, Vec<(f64, f64)>) {
+fn estimate_element_geometry(el: &str) -> (Option<(f64, f64)>, Option<[f64; 4]>, Vec<(f64, f64)>) {
     let mut pts = Vec::new();
     if el.starts_with("<circle ") || el.starts_with("<ellipse ") {
         let cx = extract_attr(el, "cx").and_then(|s| s.parse::<f64>().ok());
         let cy = extract_attr(el, "cy").and_then(|s| s.parse::<f64>().ok());
         if let (Some(cx), Some(cy)) = (cx, cy) {
+            let rx = extract_attr(el, "r")
+                .or_else(|| extract_attr(el, "rx"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(1.0)
+                .abs();
+            let ry = extract_attr(el, "r")
+                .or_else(|| extract_attr(el, "ry"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(rx)
+                .abs();
             pts.push((cx, cy));
-            return (Some((cx, cy)), pts);
+            return (Some((cx, cy)), Some([cx - rx, cy - ry, cx + rx, cy + ry]), pts);
         }
     }
     if el.starts_with("<rect ") {
@@ -140,7 +150,7 @@ fn estimate_element_center_and_points(el: &str) -> (Option<(f64, f64)>, Vec<(f64
         pts.push(c);
         pts.push((x + w * 0.25, y + h * 0.25));
         pts.push((x + w * 0.75, y + h * 0.75));
-        return (Some(c), pts);
+        return (Some(c), Some([x, y, x + w.max(0.0), y + h.max(0.0)]), pts);
     }
     if el.starts_with("<polygon ") {
         if let Some(pstr) = extract_attr(el, "points") {
@@ -162,7 +172,7 @@ fn estimate_element_center_and_points(el: &str) -> (Option<(f64, f64)>, Vec<(f64
         }
     }
     if pts.is_empty() {
-        return (None, pts);
+        return (None, None, pts);
     }
     let (mut min_x, mut max_x, mut min_y, mut max_y) =
         (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
@@ -172,7 +182,16 @@ fn estimate_element_center_and_points(el: &str) -> (Option<(f64, f64)>, Vec<(f64
         min_y = min_y.min(y);
         max_y = max_y.max(y);
     }
-    (Some(((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)), pts)
+    (
+        Some(((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)),
+        Some([min_x, min_y, max_x, max_y]),
+        pts,
+    )
+}
+
+#[inline]
+fn bboxes_disjoint(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1]
 }
 
 #[derive(Debug)]
@@ -266,7 +285,8 @@ fn parse_top_level_items(body: &str) -> Vec<BodyItem<'_>> {
 }
 
 /// Groups top-level SVG graphic elements into `<g id="obj-{id}" data-label="{label}">`
-/// wrappers based on `masks`. Preserves `<defs>`, existing `<g>` blocks, and painter order.
+/// wrappers based on `masks`. Preserves `<defs>`, existing `<g>` blocks, and exact
+/// painter Z-order (never reorders overlapping elements across one another).
 pub fn group_svg_by_object_masks(
     svg: &str,
     width: u32,
@@ -296,18 +316,27 @@ pub fn group_svg_by_object_masks(
         return svg.to_string();
     }
 
-    let items = parse_top_level_items(&svg[body_start..close_start]);
-    let mut ungrouped_prefix: Vec<&str> = Vec::new();
-    let mut group_elements: HashMap<usize, Vec<&str>> = HashMap::new();
-    let mut group_first_idx: HashMap<usize, usize> = HashMap::new();
+    struct TaggedItem<'a> {
+        item: BodyItem<'a>,
+        owner: Option<usize>,
+        bbox: Option<[f64; 4]>,
+    }
 
-    for (z_idx, item) in items.into_iter().enumerate() {
+    let items = parse_top_level_items(&svg[body_start..close_start]);
+    let mut tagged: Vec<TaggedItem<'_>> = Vec::with_capacity(items.len());
+    let mut any_grouped = false;
+
+    for item in items {
         match item {
             BodyItem::Raw(raw) => {
-                ungrouped_prefix.push(raw);
+                tagged.push(TaggedItem {
+                    item: BodyItem::Raw(raw),
+                    owner: None,
+                    bbox: None,
+                });
             }
             BodyItem::Graphic(el) => {
-                let (center, pts) = estimate_element_center_and_points(el);
+                let (center, bbox, pts) = estimate_element_geometry(el);
                 let mut best_mask: Option<(usize, usize)> = None; // (mask_idx, area)
                 for (mi, mask) in masks.iter().enumerate() {
                     let area = mask_areas[mi];
@@ -330,45 +359,97 @@ pub fn group_svg_by_object_masks(
                         }
                     }
                 }
-                if let Some((mi, _)) = best_mask {
-                    group_first_idx.entry(mi).or_insert(z_idx);
-                    group_elements.entry(mi).or_default().push(el);
-                } else {
-                    ungrouped_prefix.push(el);
+                let owner = best_mask.map(|(mi, _)| mi);
+                if owner.is_some() {
+                    any_grouped = true;
                 }
+                tagged.push(TaggedItem {
+                    item: BodyItem::Graphic(el),
+                    owner,
+                    bbox,
+                });
             }
         }
     }
 
-    if group_elements.is_empty() {
+    if !any_grouped {
         return svg.to_string();
     }
 
-    let mut ordered_groups: Vec<(usize, usize)> = group_first_idx
-        .into_iter()
-        .map(|(mi, z)| (z, mi))
-        .collect();
-    ordered_groups.sort_by_key(|&(z, mi)| (z, mi));
-
-    let mut out = String::with_capacity(svg.len() + ordered_groups.len() * 48);
-    out.push_str(&svg[..body_start]);
-    for raw in ungrouped_prefix {
-        out.push_str(raw);
-    }
-    for (_, mi) in ordered_groups {
-        let mask = &masks[mi];
-        let elems = &group_elements[&mi];
-        let _ = write!(
-            out,
-            r#"<g id="obj-{}" data-label="{}">"#,
-            mask.id,
-            escape_xml_attr(&mask.label)
-        );
-        for el in elems {
-            out.push_str(el);
+    // Safe Z-order-preserving compaction: slide a grouped graphic earlier to join its
+    // object's previous element ONLY when every intervening item is a graphic with a
+    // strictly disjoint bounding box (so rendered pixels remain 100% identical).
+    for i in 1..tagged.len() {
+        let Some(mi) = tagged[i].owner else {
+            continue;
+        };
+        let Some(b_cur) = tagged[i].bbox else {
+            continue;
+        };
+        let mut target = None;
+        for j in (0..i).rev() {
+            if tagged[j].owner == Some(mi) {
+                target = Some(j + 1);
+                break;
+            }
+            match (&tagged[j].item, tagged[j].bbox) {
+                (BodyItem::Graphic(_), Some(b_prev)) if bboxes_disjoint(b_cur, b_prev) => continue,
+                _ => break,
+            }
         }
-        out.push_str("</g>");
+        if let Some(dst) = target {
+            if dst < i {
+                let moved = tagged.remove(i);
+                tagged.insert(dst, moved);
+            }
+        }
     }
+
+    let mut seen_masks: HashMap<usize, usize> = HashMap::new();
+    let mut out = String::with_capacity(svg.len() + masks.len() * 64);
+    out.push_str(&svg[..body_start]);
+
+    let mut idx = 0usize;
+    while idx < tagged.len() {
+        if let Some(mi) = tagged[idx].owner {
+            let start = idx;
+            while idx < tagged.len() && tagged[idx].owner == Some(mi) {
+                idx += 1;
+            }
+            let mask = &masks[mi];
+            let run_no = seen_masks.entry(mi).and_modify(|c| *c += 1).or_insert(0);
+            if *run_no == 0 {
+                let _ = write!(
+                    out,
+                    r#"<g id="obj-{}" data-label="{}">"#,
+                    mask.id,
+                    escape_xml_attr(&mask.label)
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    r#"<g id="obj-{}-{}" data-obj="obj-{}" data-label="{}">"#,
+                    mask.id,
+                    *run_no,
+                    mask.id,
+                    escape_xml_attr(&mask.label)
+                );
+            }
+            for t in &tagged[start..idx] {
+                if let BodyItem::Graphic(el) = t.item {
+                    out.push_str(el);
+                }
+            }
+            out.push_str("</g>");
+        } else {
+            match tagged[idx].item {
+                BodyItem::Raw(raw) => out.push_str(raw),
+                BodyItem::Graphic(el) => out.push_str(el),
+            }
+            idx += 1;
+        }
+    }
+
     out.push_str(&svg[close_start..]);
     out
 }
@@ -417,5 +498,28 @@ mod tests {
         assert!(grouped.contains(r##"<g id="Halftone"><circle cx="10" cy="80" r="2" fill="#111111"/></g>"##));
         assert!(grouped.contains(r##"<g id="obj-1" data-label="botol"><rect x="5" y="5" width="30" height="30" fill="#ff0000"/></g>"##));
         assert!(grouped.contains(r##"<g id="obj-2" data-label="smiley"><path d="M60 60 L90 60 L90 90 L60 90 Z" fill="#00ff00"/></g>"##));
+    }
+
+    #[test]
+    fn overlapping_shapes_preserve_painter_z_order() {
+        // Large background rect (matches outer obj-2) MUST stay behind inner eye circle (matches obj-1),
+        // and an ungrouped top outline MUST stay after both.
+        let svg = concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">"#,
+            r##"<rect x="10" y="10" width="80" height="80" fill="#ffcc00"/>"##,
+            r##"<circle cx="50" cy="50" r="10" fill="#ffffff"/>"##,
+            r##"<path d="M10 10 L90 10 L90 90 L10 90 Z" fill="#111111"/>"##,
+            r#"</svg>"#
+        );
+        let masks = vec![
+            rect_mask(100, 100, 1, "eye", 35, 35, 65, 65),
+            rect_mask(100, 100, 2, "body", 5, 5, 95, 95),
+        ];
+        let grouped = group_svg_by_object_masks(svg, 100, 100, &masks);
+        let p_bg = grouped.find("#ffcc00").expect("bg");
+        let p_eye = grouped.find("#ffffff").expect("eye");
+        let p_outline = grouped.find("#111111").expect("outline");
+        assert!(p_bg < p_eye, "background must remain behind overlapping eye");
+        assert!(p_eye < p_outline, "outline must remain above overlapping eye");
     }
 }
