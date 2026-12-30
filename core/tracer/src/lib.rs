@@ -4,6 +4,7 @@
 
 mod bg;
 mod cleanup;
+mod cli_provider;
 mod clipen_autofit;
 mod clipen_blueprint;
 mod clipen_bridge;
@@ -31,6 +32,12 @@ pub use cleanup::{
     optimize_svg_geometry_and_colors, rdp_simplify, restore_comic_hatching_rgba,
     select_jaggy_refiner_windows, select_jaggy_refiner_windows_unlocked,
     should_drop_gray_halo_path,
+};
+pub use cli_provider::{
+    ClipenBrainConfig, ClipenBrainProvider, ClipenProviderStatus, build_cli_command_args,
+    build_clipen_repair_prompt, build_clipen_single_shot_prompt, extract_clipen_dsl_from_response,
+    find_executable_in_path, launch_cli_login, pick_initial_brain_provider,
+    probe_all_cli_providers, probe_cli_provider, run_clipen_brain_pipeline,
 };
 pub use clipen_autofit::{
     autofit_clipen_colors, autofit_clipen_colors_rect, autofit_clipen_geometry,

@@ -573,7 +573,7 @@ pub fn extract_openai_content(json: &str) -> Option<String> {
     None
 }
 
-fn extract_svg_palette(svg: &str) -> Vec<PaletteSwatch> {
+pub(crate) fn extract_svg_palette(svg: &str) -> Vec<PaletteSwatch> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let bytes = svg.as_bytes();
     let mut i = 0usize;
@@ -622,7 +622,7 @@ fn base64_encode(data: &[u8]) -> String {
 }
 
 /// Minimal pure-Rust RGB PNG encoder using standard uncompressed zlib blocks (0 dependencies).
-fn encode_rgb_png(rgb: &[u8], w: u32, h: u32) -> Vec<u8> {
+pub(crate) fn encode_rgb_png(rgb: &[u8], w: u32, h: u32) -> Vec<u8> {
     let row_len = w as usize * 3;
     let mut raw = Vec::with_capacity((row_len + 1) * h as usize);
     for y in 0..h as usize {
