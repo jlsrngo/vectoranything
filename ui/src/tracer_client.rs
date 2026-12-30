@@ -1,27 +1,29 @@
 #[cfg(feature = "engine")]
 pub use tracer::{
-    ClipenBrainConfig, ClipenBrainProvider, ClipenPipelineOutput, ClipenProviderStatus,
-    ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint, LocalFontFace,
-    MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch, Preset,
-    TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
+    ClipenBrainConfig, ClipenBrainPrefs, ClipenBrainProvider, ClipenPipelineOutput,
+    ClipenProviderStatus, ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint,
+    LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch,
+    Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
     append_text_elements_to_svg, dehalo_before_trace, discover_local_fonts, find_clipen_binary,
-    format_hex, launch_cli_login, match_and_outline_text, match_and_outline_text_with_mode,
-    nearest_svg_fill_hex, paint_and_weld_at, parse_hex, pick_color_at, pick_initial_brain_provider,
-    probe_all_cli_providers, probe_cli_provider, probe_vlm_endpoint, run_clipen_brain_pipeline,
-    run_clipen_vlm_pipeline, sample_ocr_box_colors, target_dimensions,
+    format_hex, launch_cli_login, load_clipen_brain_prefs, match_and_outline_text,
+    match_and_outline_text_with_mode, nearest_svg_fill_hex, paint_and_weld_at, parse_hex,
+    pick_color_at, pick_initial_brain_provider, probe_all_cli_providers, probe_cli_provider,
+    probe_vlm_endpoint, run_clipen_brain_pipeline, run_clipen_vlm_pipeline, sample_ocr_box_colors,
+    save_clipen_brain_prefs, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
 pub use stub_types::{
-    ClipenBrainConfig, ClipenBrainProvider, ClipenPipelineOutput, ClipenProviderStatus,
-    ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint, LocalFontFace,
-    MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch, Preset,
-    TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
+    ClipenBrainConfig, ClipenBrainPrefs, ClipenBrainProvider, ClipenPipelineOutput,
+    ClipenProviderStatus, ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint,
+    LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch,
+    Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
     append_text_elements_to_svg, dehalo_before_trace, discover_local_fonts, find_clipen_binary,
-    format_hex, launch_cli_login, match_and_outline_text, match_and_outline_text_with_mode,
-    nearest_svg_fill_hex, paint_and_weld_at, parse_hex, pick_color_at, pick_initial_brain_provider,
-    probe_all_cli_providers, probe_cli_provider, probe_vlm_endpoint, run_clipen_brain_pipeline,
-    run_clipen_vlm_pipeline, sample_ocr_box_colors, target_dimensions,
+    format_hex, launch_cli_login, load_clipen_brain_prefs, match_and_outline_text,
+    match_and_outline_text_with_mode, nearest_svg_fill_hex, paint_and_weld_at, parse_hex,
+    pick_color_at, pick_initial_brain_provider, probe_all_cli_providers, probe_cli_provider,
+    probe_vlm_endpoint, run_clipen_brain_pipeline, run_clipen_vlm_pipeline, sample_ocr_box_colors,
+    save_clipen_brain_prefs, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
@@ -555,18 +557,45 @@ mod stub_types {
         }
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ClipenBrainPrefs {
+        pub provider: ClipenBrainProvider,
+        pub model: String,
+        pub endpoint_url: String,
+        pub isolate_foreground: bool,
+        pub inject_blueprint: bool,
+        pub autofit_geometry: bool,
+        pub enforce_gbnf_grammar: bool,
+    }
+
+    impl Default for ClipenBrainPrefs {
+        fn default() -> Self {
+            Self {
+                provider: ClipenBrainProvider::Claude,
+                model: "auto".to_string(),
+                endpoint_url: DEFAULT_CLIPEN_VLM_URL.to_string(),
+                isolate_foreground: false,
+                inject_blueprint: true,
+                autofit_geometry: true,
+                enforce_gbnf_grammar: true,
+            }
+        }
+    }
+
     #[derive(Debug, Clone)]
     pub struct ClipenBrainConfig {
         pub provider: ClipenBrainProvider,
         pub model: String,
         pub endpoint_url: String,
         pub clipen_bin: Option<std::path::PathBuf>,
+        pub cli_bin_override: Option<std::path::PathBuf>,
         pub isolate_foreground: bool,
         pub inject_blueprint: bool,
         pub autofit_geometry: bool,
         pub enforce_gbnf_grammar: bool,
         pub max_artboard_dim: u32,
         pub max_repair_attempts: u8,
+        pub timeout_secs: u64,
     }
 
     impl Default for ClipenBrainConfig {
@@ -576,14 +605,24 @@ mod stub_types {
                 model: "auto".to_string(),
                 endpoint_url: DEFAULT_CLIPEN_VLM_URL.to_string(),
                 clipen_bin: None,
+                cli_bin_override: None,
                 isolate_foreground: false,
                 inject_blueprint: true,
                 autofit_geometry: true,
                 enforce_gbnf_grammar: true,
                 max_artboard_dim: 512,
                 max_repair_attempts: 1,
+                timeout_secs: 180,
             }
         }
+    }
+
+    pub fn load_clipen_brain_prefs() -> Option<ClipenBrainPrefs> {
+        None
+    }
+
+    pub fn save_clipen_brain_prefs(_prefs: &ClipenBrainPrefs) -> Result<(), String> {
+        Ok(())
     }
 
     pub fn probe_cli_provider(
