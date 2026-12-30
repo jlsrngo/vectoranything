@@ -6,14 +6,17 @@ use super::pixels::decode_source_rgba;
 use super::state::*;
 use super::VectorAnythingApp;
 use crate::tracer_client::{
-    ClipenBrainConfig, ClipenBrainProvider, ClipenPipelineOutput, ClipenProviderStatus,
-    DEFAULT_CLIPEN_VLM_URL, find_clipen_binary, launch_cli_login, pick_initial_brain_provider,
-    probe_all_cli_providers, run_clipen_brain_pipeline,
+    ClipenBrainConfig, ClipenBrainPrefs, ClipenBrainProvider, ClipenPipelineOutput,
+    ClipenProviderStatus, DEFAULT_CLIPEN_VLM_URL, find_clipen_binary, launch_cli_login,
+    load_clipen_brain_prefs, pick_initial_brain_provider, probe_all_cli_providers,
+    probe_vlm_endpoint, run_clipen_brain_pipeline, save_clipen_brain_prefs,
 };
 use gpui_kit::{ClipboardItem, Context, Image, ImageFormat, RenderImage, SvgRenderer};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const ALT_LOCAL_BRIDGE_URL: &str = "http://127.0.0.1:20288/v1/chat/completions";
 
 pub(super) fn models_bin_dir() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
@@ -30,17 +33,42 @@ pub(super) fn models_bin_dir() -> Option<PathBuf> {
 }
 
 pub(super) fn initial_clipen_state() -> ClipenEngineState {
+    let saved = load_clipen_brain_prefs();
     let cfg = ClipenBrainConfig::default();
-    let endpoint_url = if cfg.endpoint_url.is_empty() {
-        DEFAULT_CLIPEN_VLM_URL.to_string()
-    } else {
-        cfg.endpoint_url
-    };
+    let mut endpoint_url = saved
+        .as_ref()
+        .map(|p| p.endpoint_url.clone())
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| {
+            if cfg.endpoint_url.is_empty() {
+                DEFAULT_CLIPEN_VLM_URL.to_string()
+            } else {
+                cfg.endpoint_url
+            }
+        });
+
+    // If default 8080 is offline and a local OpenAI-compatible bridge on 20288 is active,
+    // adopt it seamlessly without requiring manual env configuration.
+    if saved.is_none()
+        && endpoint_url == DEFAULT_CLIPEN_VLM_URL
+        && !probe_vlm_endpoint(&endpoint_url, 80)
+        && probe_vlm_endpoint(ALT_LOCAL_BRIDGE_URL, 80)
+    {
+        endpoint_url = ALT_LOCAL_BRIDGE_URL.to_string();
+    }
+
     let extra_dir = models_bin_dir();
     let clipen_bin_ready = find_clipen_binary(extra_dir.as_deref()).is_some();
     let providers = probe_all_cli_providers(&endpoint_url);
-    let provider = pick_initial_brain_provider(&providers);
-    let model = provider.default_model().to_string();
+    let provider = saved
+        .as_ref()
+        .map(|p| p.provider)
+        .unwrap_or_else(|| pick_initial_brain_provider(&providers));
+    let model = saved
+        .as_ref()
+        .map(|p| p.model.clone())
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| provider.default_model().to_string());
     let vlm_server_ready = providers
         .iter()
         .find(|p| p.provider == provider)
@@ -52,10 +80,22 @@ pub(super) fn initial_clipen_state() -> ClipenEngineState {
         model,
         providers,
         endpoint_url,
-        isolate_foreground: cfg.isolate_foreground,
-        inject_blueprint: cfg.inject_blueprint,
-        autofit_geometry: cfg.autofit_geometry,
-        enforce_gbnf: cfg.enforce_gbnf_grammar,
+        isolate_foreground: saved
+            .as_ref()
+            .map(|p| p.isolate_foreground)
+            .unwrap_or(cfg.isolate_foreground),
+        inject_blueprint: saved
+            .as_ref()
+            .map(|p| p.inject_blueprint)
+            .unwrap_or(cfg.inject_blueprint),
+        autofit_geometry: saved
+            .as_ref()
+            .map(|p| p.autofit_geometry)
+            .unwrap_or(cfg.autofit_geometry),
+        enforce_gbnf: saved
+            .as_ref()
+            .map(|p| p.enforce_gbnf_grammar)
+            .unwrap_or(cfg.enforce_gbnf_grammar),
         clipen_bin_ready,
         vlm_server_ready,
         last_dsl: None,
@@ -64,6 +104,19 @@ pub(super) fn initial_clipen_state() -> ClipenEngineState {
 }
 
 impl VectorAnythingApp {
+    pub(super) fn persist_clipen_prefs(&self) {
+        let prefs = ClipenBrainPrefs {
+            provider: self.clipen.provider,
+            model: self.clipen.model.clone(),
+            endpoint_url: self.clipen.endpoint_url.clone(),
+            isolate_foreground: self.clipen.isolate_foreground,
+            inject_blueprint: self.clipen.inject_blueprint,
+            autofit_geometry: self.clipen.autofit_geometry,
+            enforce_gbnf_grammar: self.clipen.enforce_gbnf,
+        };
+        let _ = save_clipen_brain_prefs(&prefs);
+    }
+
     pub(super) fn active_clipen_provider_status(&self) -> Option<&ClipenProviderStatus> {
         self.clipen
             .providers
@@ -73,6 +126,12 @@ impl VectorAnythingApp {
 
     pub(super) fn refresh_clipen_status(&mut self, notify_toast: bool, cx: &mut Context<Self>) {
         let extra_dir = models_bin_dir();
+        if self.clipen.endpoint_url == DEFAULT_CLIPEN_VLM_URL
+            && !probe_vlm_endpoint(&self.clipen.endpoint_url, 80)
+            && probe_vlm_endpoint(ALT_LOCAL_BRIDGE_URL, 80)
+        {
+            self.clipen.endpoint_url = ALT_LOCAL_BRIDGE_URL.to_string();
+        }
         let endpoint = self.clipen.endpoint_url.clone();
         self.clipen.clipen_bin_ready = find_clipen_binary(extra_dir.as_deref()).is_some();
         self.clipen.providers = probe_all_cli_providers(&endpoint);
@@ -120,6 +179,7 @@ impl VectorAnythingApp {
             .find(|p| p.provider == provider)
             .map(|p| p.ready())
             .unwrap_or(false);
+        self.persist_clipen_prefs();
         cx.notify();
     }
 
@@ -128,6 +188,7 @@ impl VectorAnythingApp {
             return;
         }
         self.clipen.model = model;
+        self.persist_clipen_prefs();
         cx.notify();
     }
 
@@ -144,6 +205,7 @@ impl VectorAnythingApp {
         {
             self.clipen.model = provider.default_model().to_string();
         }
+        self.persist_clipen_prefs();
         match launch_cli_login(provider) {
             Ok(msg) => self.push_toast(msg, ToastKind::Ok, 3600, cx),
             Err(err) => self.push_toast(err, ToastKind::Error, 3800, cx),
@@ -153,11 +215,13 @@ impl VectorAnythingApp {
 
     pub(super) fn toggle_clipen_blueprint(&mut self, checked: bool, cx: &mut Context<Self>) {
         self.clipen.inject_blueprint = checked;
+        self.persist_clipen_prefs();
         cx.notify();
     }
 
     pub(super) fn toggle_clipen_autofit(&mut self, checked: bool, cx: &mut Context<Self>) {
         self.clipen.autofit_geometry = checked;
+        self.persist_clipen_prefs();
         cx.notify();
     }
 

@@ -246,6 +246,7 @@ impl VectorAnythingApp {
 
     pub(super) fn toggle_clipen_isolate(&mut self, checked: bool, cx: &mut Context<Self>) {
         self.clipen.isolate_foreground = checked;
+        self.persist_clipen_prefs();
         if self.engine == VectorEngine::AiClipen && self.source.is_some() {
             self.schedule_trace(0, cx);
         }
@@ -254,6 +255,7 @@ impl VectorAnythingApp {
 
     pub(super) fn toggle_clipen_gbnf(&mut self, checked: bool, cx: &mut Context<Self>) {
         self.clipen.enforce_gbnf = checked;
+        self.persist_clipen_prefs();
         if self.engine == VectorEngine::AiClipen && self.source.is_some() {
             self.schedule_trace(0, cx);
         }
