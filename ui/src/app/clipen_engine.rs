@@ -1,12 +1,14 @@
-//! Engine v2 (`AI Clipen`) UI controller: runs `Qwen3-VL -> Clipen-Pipe -> clipen --strict`
+//! Engine v2 (`AI Clipen`) UI controller: runs single-purpose Local CLI Brains
+//! (`claude`, `codex`, `gemini`, `opencode`) or Local HTTP VLM -> `Clipen-Pipe` -> `clipen --strict`
 //! completely decoupled from legacy Engine v1 (`core/trace`, `ai.rs`, OCR).
 
 use super::pixels::decode_source_rgba;
 use super::state::*;
 use super::VectorAnythingApp;
 use crate::tracer_client::{
-    ClipenPipelineOutput, ClipenVlmConfig, DEFAULT_CLIPEN_VLM_URL, find_clipen_binary,
-    probe_vlm_endpoint, run_clipen_vlm_pipeline,
+    ClipenBrainConfig, ClipenBrainProvider, ClipenPipelineOutput, ClipenProviderStatus,
+    DEFAULT_CLIPEN_VLM_URL, find_clipen_binary, launch_cli_login, pick_initial_brain_provider,
+    probe_all_cli_providers, run_clipen_brain_pipeline,
 };
 use gpui_kit::{ClipboardItem, Context, Image, ImageFormat, RenderImage, SvgRenderer};
 use std::path::PathBuf;
@@ -28,17 +30,31 @@ pub(super) fn models_bin_dir() -> Option<PathBuf> {
 }
 
 pub(super) fn initial_clipen_state() -> ClipenEngineState {
-    let cfg = ClipenVlmConfig::default();
+    let cfg = ClipenBrainConfig::default();
+    let endpoint_url = if cfg.endpoint_url.is_empty() {
+        DEFAULT_CLIPEN_VLM_URL.to_string()
+    } else {
+        cfg.endpoint_url
+    };
     let extra_dir = models_bin_dir();
     let clipen_bin_ready = find_clipen_binary(extra_dir.as_deref()).is_some();
-    let vlm_server_ready = probe_vlm_endpoint(&cfg.endpoint_url, 120);
+    let providers = probe_all_cli_providers(&endpoint_url);
+    let provider = pick_initial_brain_provider(&providers);
+    let model = provider.default_model().to_string();
+    let vlm_server_ready = providers
+        .iter()
+        .find(|p| p.provider == provider)
+        .map(|p| p.ready())
+        .unwrap_or(false);
+
     ClipenEngineState {
-        endpoint_url: if cfg.endpoint_url.is_empty() {
-            DEFAULT_CLIPEN_VLM_URL.to_string()
-        } else {
-            cfg.endpoint_url
-        },
+        provider,
+        model,
+        providers,
+        endpoint_url,
         isolate_foreground: cfg.isolate_foreground,
+        inject_blueprint: cfg.inject_blueprint,
+        autofit_geometry: cfg.autofit_geometry,
         enforce_gbnf: cfg.enforce_gbnf_grammar,
         clipen_bin_ready,
         vlm_server_ready,
@@ -48,25 +64,100 @@ pub(super) fn initial_clipen_state() -> ClipenEngineState {
 }
 
 impl VectorAnythingApp {
+    pub(super) fn active_clipen_provider_status(&self) -> Option<&ClipenProviderStatus> {
+        self.clipen
+            .providers
+            .iter()
+            .find(|p| p.provider == self.clipen.provider)
+    }
+
     pub(super) fn refresh_clipen_status(&mut self, notify_toast: bool, cx: &mut Context<Self>) {
         let extra_dir = models_bin_dir();
         let endpoint = self.clipen.endpoint_url.clone();
         self.clipen.clipen_bin_ready = find_clipen_binary(extra_dir.as_deref()).is_some();
-        self.clipen.vlm_server_ready = probe_vlm_endpoint(&endpoint, 180);
+        self.clipen.providers = probe_all_cli_providers(&endpoint);
+        let active_status = self.active_clipen_provider_status().cloned();
+        self.clipen.vlm_server_ready = active_status.as_ref().map(|s| s.ready()).unwrap_or(false);
+
         if notify_toast {
-            let msg = match (self.clipen.clipen_bin_ready, self.clipen.vlm_server_ready) {
-                (true, true) => "AI Clipen v2 siap: binary `clipen` & VLM server aktif.".to_string(),
-                (false, true) => "VLM server aktif, tapi binary `clipen` belum ditemukan di PATH/models.".to_string(),
-                (true, false) => format!("Binary `clipen` siap, tapi VLM server belum aktif di {endpoint}."),
-                (false, false) => "Binary `clipen` & VLM server lokal belum aktif.".to_string(),
+            let prov_name = self.clipen.provider.label();
+            let msg = match (self.clipen.clipen_bin_ready, active_status) {
+                (true, Some(s)) if s.ready() => {
+                    format!("AI Clipen siap: `clipen` & {prov_name} aktif (mode 1-tugas tanpa chat).")
+                }
+                (false, Some(s)) if s.ready() => {
+                    format!("{prov_name} siap, tapi binary `clipen` belum ditemukan di PATH/models.")
+                }
+                (true, Some(s)) => {
+                    format!("`clipen` siap, tapi {prov_name}: {}.", s.status_label)
+                }
+                _ => format!("Binary `clipen` & {prov_name} belum siap."),
             };
             let kind = if self.clipen.clipen_bin_ready && self.clipen.vlm_server_ready {
                 ToastKind::Ok
             } else {
                 ToastKind::Error
             };
-            self.push_toast(msg, kind, 2600, cx);
+            self.push_toast(msg, kind, 2800, cx);
         }
+        cx.notify();
+    }
+
+    pub(super) fn select_clipen_provider(
+        &mut self,
+        provider: ClipenBrainProvider,
+        cx: &mut Context<Self>,
+    ) {
+        if self.clipen.provider == provider {
+            return;
+        }
+        self.clipen.provider = provider;
+        self.clipen.model = provider.default_model().to_string();
+        self.clipen.vlm_server_ready = self
+            .clipen
+            .providers
+            .iter()
+            .find(|p| p.provider == provider)
+            .map(|p| p.ready())
+            .unwrap_or(false);
+        cx.notify();
+    }
+
+    pub(super) fn select_clipen_model(&mut self, model: String, cx: &mut Context<Self>) {
+        if self.clipen.model == model {
+            return;
+        }
+        self.clipen.model = model;
+        cx.notify();
+    }
+
+    pub(super) fn login_clipen_provider(
+        &mut self,
+        provider: ClipenBrainProvider,
+        cx: &mut Context<Self>,
+    ) {
+        self.clipen.provider = provider;
+        if !provider
+            .model_presets()
+            .iter()
+            .any(|m| *m == self.clipen.model)
+        {
+            self.clipen.model = provider.default_model().to_string();
+        }
+        match launch_cli_login(provider) {
+            Ok(msg) => self.push_toast(msg, ToastKind::Ok, 3600, cx),
+            Err(err) => self.push_toast(err, ToastKind::Error, 3800, cx),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_clipen_blueprint(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.clipen.inject_blueprint = checked;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_clipen_autofit(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.clipen.autofit_geometry = checked;
         cx.notify();
     }
 
@@ -89,11 +180,16 @@ impl VectorAnythingApp {
         self.tracing_ai = true;
         self.trace_error = None;
 
-        let mut cfg = ClipenVlmConfig::default();
+        let mut cfg = ClipenBrainConfig::default();
+        cfg.provider = self.clipen.provider;
+        cfg.model = self.clipen.model.clone();
         cfg.endpoint_url = self.clipen.endpoint_url.clone();
         cfg.isolate_foreground = self.clipen.isolate_foreground;
+        cfg.inject_blueprint = self.clipen.inject_blueprint;
+        cfg.autofit_geometry = self.clipen.autofit_geometry;
         cfg.enforce_gbnf_grammar = self.clipen.enforce_gbnf;
 
+        let provider_label = cfg.provider.label();
         let extra_dir = models_bin_dir();
         let export_base = src.export_base.clone();
         let raw_bytes = src.raw_bytes.clone();
@@ -114,7 +210,7 @@ impl VectorAnythingApp {
                     let started = Instant::now();
                     let (rgba, w, h) = decode_source_rgba(&raw_bytes, src_fmt, svg_rgba)?;
                     let out: ClipenPipelineOutput =
-                        run_clipen_vlm_pipeline(&rgba, w, h, &cfg, extra_dir.as_deref())?;
+                        run_clipen_brain_pipeline(&rgba, w, h, &cfg, extra_dir.as_deref())?;
                     let rendered =
                         Image::from_bytes(ImageFormat::Svg, out.trace.svg.as_bytes().to_vec())
                             .to_image_data(renderer)
@@ -141,7 +237,7 @@ impl VectorAnythingApp {
                         app.editable_layers = None;
                         app.edit_undo_stack.clear();
                         app.ai_last_info = Some(format!(
-                            "AI Clipen v2 ({} objek · strict OK)",
+                            "AI Clipen · {provider_label} ({} objek · strict OK)",
                             out.trace.shapes
                         ));
                         app.trace_error = None;
@@ -155,8 +251,11 @@ impl VectorAnythingApp {
                     Err(msg) => {
                         let extra = models_bin_dir();
                         app.clipen.clipen_bin_ready = find_clipen_binary(extra.as_deref()).is_some();
-                        app.clipen.vlm_server_ready =
-                            probe_vlm_endpoint(&app.clipen.endpoint_url, 150);
+                        app.clipen.providers = probe_all_cli_providers(&app.clipen.endpoint_url);
+                        app.clipen.vlm_server_ready = app
+                            .active_clipen_provider_status()
+                            .map(|s| s.ready())
+                            .unwrap_or(false);
                         app.result = None;
                         app.trace_error = Some(msg);
                     }

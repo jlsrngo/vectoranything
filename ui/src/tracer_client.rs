@@ -1,23 +1,27 @@
 #[cfg(feature = "engine")]
 pub use tracer::{
-    ClipenPipelineOutput, ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint,
-    LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch,
-    Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
+    ClipenBrainConfig, ClipenBrainProvider, ClipenPipelineOutput, ClipenProviderStatus,
+    ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint, LocalFontFace,
+    MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch, Preset,
+    TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
     append_text_elements_to_svg, dehalo_before_trace, discover_local_fonts, find_clipen_binary,
-    format_hex, match_and_outline_text, match_and_outline_text_with_mode, nearest_svg_fill_hex,
-    paint_and_weld_at, parse_hex, pick_color_at, probe_vlm_endpoint, run_clipen_vlm_pipeline,
-    sample_ocr_box_colors, target_dimensions,
+    format_hex, launch_cli_login, match_and_outline_text, match_and_outline_text_with_mode,
+    nearest_svg_fill_hex, paint_and_weld_at, parse_hex, pick_color_at, pick_initial_brain_provider,
+    probe_all_cli_providers, probe_cli_provider, probe_vlm_endpoint, run_clipen_brain_pipeline,
+    run_clipen_vlm_pipeline, sample_ocr_box_colors, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
 pub use stub_types::{
-    ClipenPipelineOutput, ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint,
-    LocalFontFace, MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch,
-    Preset, TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
+    ClipenBrainConfig, ClipenBrainProvider, ClipenPipelineOutput, ClipenProviderStatus,
+    ClipenVlmConfig, ColorMerge, DEFAULT_CLIPEN_VLM_URL, FontStyleHint, LocalFontFace,
+    MatchedCurveText, OcrMatchMode, OcrOutputMode, OcrTextElement, PaletteSwatch, Preset,
+    TextCurvePath, TraceOutput, TraceSettings, UiMode, append_text_curves_to_svg,
     append_text_elements_to_svg, dehalo_before_trace, discover_local_fonts, find_clipen_binary,
-    format_hex, match_and_outline_text, match_and_outline_text_with_mode, nearest_svg_fill_hex,
-    paint_and_weld_at, parse_hex, pick_color_at, probe_vlm_endpoint, run_clipen_vlm_pipeline,
-    sample_ocr_box_colors, target_dimensions,
+    format_hex, launch_cli_login, match_and_outline_text, match_and_outline_text_with_mode,
+    nearest_svg_fill_hex, paint_and_weld_at, parse_hex, pick_color_at, pick_initial_brain_provider,
+    probe_all_cli_providers, probe_cli_provider, probe_vlm_endpoint, run_clipen_brain_pipeline,
+    run_clipen_vlm_pipeline, sample_ocr_box_colors, target_dimensions,
 };
 
 #[cfg(not(feature = "engine"))]
@@ -453,6 +457,169 @@ mod stub_types {
         _width: u32,
         _height: u32,
         _cfg: &ClipenVlmConfig,
+        _extra_bin_dir: Option<&std::path::Path>,
+    ) -> Result<ClipenPipelineOutput, String> {
+        Err("Engine Clipen tidak aktif pada build `--no-default-features`.".to_string())
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ClipenBrainProvider {
+        Claude,
+        Codex,
+        Gemini,
+        OpenCode,
+        LocalHttp,
+    }
+
+    impl ClipenBrainProvider {
+        pub const ALL: &'static [ClipenBrainProvider] = &[
+            ClipenBrainProvider::Claude,
+            ClipenBrainProvider::Codex,
+            ClipenBrainProvider::Gemini,
+            ClipenBrainProvider::OpenCode,
+            ClipenBrainProvider::LocalHttp,
+        ];
+
+        pub fn id(self) -> &'static str {
+            match self {
+                Self::Claude => "claude",
+                Self::Codex => "codex",
+                Self::Gemini => "gemini",
+                Self::OpenCode => "opencode",
+                Self::LocalHttp => "local_http",
+            }
+        }
+
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Claude => "Claude CLI",
+                Self::Codex => "Codex CLI",
+                Self::Gemini => "Gemini CLI",
+                Self::OpenCode => "OpenCode",
+                Self::LocalHttp => "HTTP Lokal",
+            }
+        }
+
+        pub fn short_label(self) -> &'static str {
+            match self {
+                Self::Claude => "Claude",
+                Self::Codex => "Codex",
+                Self::Gemini => "Gemini",
+                Self::OpenCode => "OpenCode",
+                Self::LocalHttp => "HTTP",
+            }
+        }
+
+        pub fn login_command(self) -> Option<&'static str> {
+            match self {
+                Self::Claude => Some("claude auth login"),
+                Self::Codex => Some("codex login"),
+                Self::Gemini => Some("gemini"),
+                Self::OpenCode => Some("opencode auth login"),
+                Self::LocalHttp => None,
+            }
+        }
+
+        pub fn model_presets(self) -> &'static [&'static str] {
+            match self {
+                Self::Claude => &["auto", "claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
+                Self::Codex => &["auto", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex"],
+                Self::Gemini => &["auto", "gemini-2.5-pro", "gemini-2.5-flash"],
+                Self::OpenCode => &["auto", "opencode/big-pickle", "opencode/gpt-5-nano"],
+                Self::LocalHttp => &["qwen3-vl-2b-clipen"],
+            }
+        }
+
+        pub fn default_model(self) -> &'static str {
+            self.model_presets()[0]
+        }
+
+        pub fn is_local_cli(self) -> bool {
+            !matches!(self, Self::LocalHttp)
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ClipenProviderStatus {
+        pub provider: ClipenBrainProvider,
+        pub installed: bool,
+        pub logged_in: bool,
+        pub binary_path: Option<std::path::PathBuf>,
+        pub status_label: String,
+        pub detail: String,
+    }
+
+    impl ClipenProviderStatus {
+        pub fn ready(&self) -> bool {
+            self.installed && self.logged_in
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct ClipenBrainConfig {
+        pub provider: ClipenBrainProvider,
+        pub model: String,
+        pub endpoint_url: String,
+        pub clipen_bin: Option<std::path::PathBuf>,
+        pub isolate_foreground: bool,
+        pub inject_blueprint: bool,
+        pub autofit_geometry: bool,
+        pub enforce_gbnf_grammar: bool,
+        pub max_artboard_dim: u32,
+        pub max_repair_attempts: u8,
+    }
+
+    impl Default for ClipenBrainConfig {
+        fn default() -> Self {
+            Self {
+                provider: ClipenBrainProvider::Claude,
+                model: "auto".to_string(),
+                endpoint_url: DEFAULT_CLIPEN_VLM_URL.to_string(),
+                clipen_bin: None,
+                isolate_foreground: false,
+                inject_blueprint: true,
+                autofit_geometry: true,
+                enforce_gbnf_grammar: true,
+                max_artboard_dim: 512,
+                max_repair_attempts: 1,
+            }
+        }
+    }
+
+    pub fn probe_cli_provider(
+        provider: ClipenBrainProvider,
+        _endpoint_url: &str,
+    ) -> ClipenProviderStatus {
+        ClipenProviderStatus {
+            provider,
+            installed: false,
+            logged_in: false,
+            binary_path: None,
+            status_label: "Nonaktif".to_string(),
+            detail: "Build no-engine".to_string(),
+        }
+    }
+
+    pub fn probe_all_cli_providers(endpoint_url: &str) -> Vec<ClipenProviderStatus> {
+        ClipenBrainProvider::ALL
+            .iter()
+            .map(|&p| probe_cli_provider(p, endpoint_url))
+            .collect()
+    }
+
+    pub fn pick_initial_brain_provider(_statuses: &[ClipenProviderStatus]) -> ClipenBrainProvider {
+        ClipenBrainProvider::Claude
+    }
+
+    pub fn launch_cli_login(_provider: ClipenBrainProvider) -> Result<String, String> {
+        Err("Engine Clipen tidak aktif pada build `--no-default-features`.".to_string())
+    }
+
+    pub fn run_clipen_brain_pipeline(
+        _rgba: &[u8],
+        _width: u32,
+        _height: u32,
+        _cfg: &ClipenBrainConfig,
         _extra_bin_dir: Option<&std::path::Path>,
     ) -> Result<ClipenPipelineOutput, String> {
         Err("Engine Clipen tidak aktif pada build `--no-default-features`.".to_string())

@@ -1,4 +1,4 @@
-use crate::tracer_client::TraceOutput;
+use crate::tracer_client::{ClipenBrainProvider, ClipenProviderStatus, TraceOutput};
 use gpui_kit::ImageFormat;
 use gpui_kit::RenderImage;
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 pub(super) enum VectorEngine {
     /// Engine v1 (Legacy pixel tracer: core/trace + AI upscaler/restorer + OCR).
     ClassicTrace,
-    /// Engine v2 (AI Geometry Compiler: Qwen3-VL -> Clipen-Pipe -> clipen --strict).
+    /// Engine v2 (AI Geometry Compiler: Local CLI / VLM -> Clipen-Pipe -> clipen --strict).
     AiClipen,
 }
 
@@ -22,8 +22,13 @@ impl VectorEngine {
 }
 
 pub(super) struct ClipenEngineState {
+    pub(super) provider: ClipenBrainProvider,
+    pub(super) model: String,
+    pub(super) providers: Vec<ClipenProviderStatus>,
     pub(super) endpoint_url: String,
     pub(super) isolate_foreground: bool,
+    pub(super) inject_blueprint: bool,
+    pub(super) autofit_geometry: bool,
     pub(super) enforce_gbnf: bool,
     pub(super) clipen_bin_ready: bool,
     pub(super) vlm_server_ready: bool,
