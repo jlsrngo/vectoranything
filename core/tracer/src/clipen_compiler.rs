@@ -28,6 +28,11 @@ pub struct ClipenCompileConfig {
     pub max_colors: usize,
     /// Minimum region area in artboard px² (filters micro-specks; default `1.2`).
     pub min_area_artboard: f64,
+    /// Maximum area (in artboard px²) of stray chromatic halo specks to absorb into neighbors (default `4.5`).
+    pub despeckle_halo_area: f64,
+    /// Optional uniform ink stroke width (`CleanStroke` mode): skips thin jagged ink-skeleton webs
+    /// and outlines clean color fills with uniform `stroke(ink, width=..., align="outside", join="round")`.
+    pub clean_stroke_width: Option<f64>,
     /// Maximum number of emitted Clipen shapes (default `600`).
     pub max_shapes: usize,
     /// Curve fitting tolerance passed to `clipen`'s `sketch(..., tol=...)` (default `0.35`).
@@ -43,6 +48,8 @@ impl Default for ClipenCompileConfig {
             artboard_h: 300.0,
             max_colors: 9,
             min_area_artboard: 1.2,
+            despeckle_halo_area: 2.0,
+            clean_stroke_width: None,
             max_shapes: 600,
             sketch_tol: 0.35,
             max_contour_pts: 96,
@@ -83,6 +90,7 @@ enum CompiledGeom {
     },
     Sketch {
         pts: Vec<(f64, f64)>,
+        corners: Vec<usize>,
         sharp_poly: bool,
     },
 }
@@ -149,7 +157,7 @@ pub fn compile_rgba_to_clipen(
     }
 
     // Despeckle single-pixel anti-aliasing noise on the label grid.
-    let labels = majority_despeckle(&labels, w, h, palette_rgb.len());
+    let mut labels = majority_despeckle(&labels, w, h, palette_rgb.len());
     let bg_idx = border_counts
         .iter()
         .enumerate()
@@ -157,12 +165,24 @@ pub fn compile_rgba_to_clipen(
         .map(|(idx, _)| idx)
         .unwrap_or(0);
     let bg_hex = palette_hex[bg_idx].clone();
+    let ink_idx = palette_rgb
+        .iter()
+        .enumerate()
+        .filter(|&(_, &[r, g, b])| (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64) < 72.0)
+        .min_by(|&(_, a), &(_, b)| {
+            let la = 0.299 * a[0] as f64 + 0.587 * a[1] as f64 + 0.114 * a[2] as f64;
+            let lb = 0.299 * b[0] as f64 + 0.587 * b[1] as f64 + 0.114 * b[2] as f64;
+            la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(idx, _)| idx);
 
-    // 2. Extract connected components & absorb sub-threshold specks into neighbors.
+    // 2. Absorb micro-specks & stray chromatic halo artifacts into majority neighbors BEFORE contour tracing.
     let sx = cfg.artboard_w / w as f64;
     let sy = cfg.artboard_h / h as f64;
     let px_area_ab = sx * sy;
     let min_area_px = (cfg.min_area_artboard / px_area_ab.max(1e-9)).max(4.0) as usize;
+    let halo_max_px = (cfg.despeckle_halo_area / px_area_ab.max(1e-9)).max(min_area_px as f64) as usize;
+    absorb_halo_and_micro_specks(&mut labels, w, h, bg_idx, ink_idx, min_area_px, halo_max_px);
 
     let mut visited = vec![false; w * h];
     let mut stack = Vec::with_capacity(1024);
@@ -236,6 +256,14 @@ pub fn compile_rgba_to_clipen(
         let outer_ring_ab: Vec<(f64, f64)> =
             outer_px.iter().map(|&(x, y)| (x * sx, y * sy)).collect();
         let outer_area_ab = signed_area(&outer_ring_ab).abs().max(area_ab);
+
+        // In CleanStroke mode, skip hollow/sprawling thin ink-outline webs (keeping solid ink shapes like pupils/throat/dots).
+        if cfg.clean_stroke_width.is_some()
+            && Some(lbl as usize) == ink_idx
+            && (area_ab / outer_area_ab.max(1e-6)) < 0.42
+        {
+            continue;
+        }
 
         // Geometric primitive promotion check (strict IoU threshold so unique hand-drawn shapes never distort!).
         let geom = classify_or_fit_contour(
@@ -318,6 +346,9 @@ pub fn compile_rgba_to_clipen(
         dsl.push_str(&format!("swatch(\"c{ci}\", \"{hex}\")\n"));
     }
 
+    let ink_hex_str = ink_idx
+        .map(|i| palette_hex[i].as_str())
+        .unwrap_or("#3d1e19");
     let mut circles = 0usize;
     let mut ellipses = 0usize;
     let mut rects = 0usize;
@@ -330,11 +361,17 @@ pub fn compile_rgba_to_clipen(
             dsl.push_str(&format!("\nlayer(\"depth_{cur_depth}\")\n"));
         }
         let id = format!("s{:03}_c{}", idx + 1, reg.swatch_idx);
+        let stroke_clause = match cfg.clean_stroke_width {
+            Some(sw) if sw > 0.0 && Some(reg.swatch_idx) != ink_idx && reg.area_ab >= 22.0 => {
+                format!("stroke(\"{ink_hex_str}\", width={sw:.2}, align=\"outside\", join=\"round\")")
+            }
+            _ => "no_stroke()".to_string(),
+        };
         match &reg.geom {
             CompiledGeom::Circle { cx, cy, r } => {
                 circles += 1;
                 dsl.push_str(&format!(
-                    "{id} = circle(r={r:.2}, at=({cx:.2}, {cy:.2})) | fill(\"{}\") | no_stroke()\n",
+                    "{id} = circle(r={r:.2}, at=({cx:.2}, {cy:.2})) | fill(\"{}\") | {stroke_clause}\n",
                     reg.hex
                 ));
             }
@@ -348,12 +385,12 @@ pub fn compile_rgba_to_clipen(
                 ellipses += 1;
                 if rot_deg.abs() < 2.0 {
                     dsl.push_str(&format!(
-                        "{id} = ellipse({rx:.2}, {ry:.2}, at=({cx:.2}, {cy:.2})) | fill(\"{}\") | no_stroke()\n",
+                        "{id} = ellipse({rx:.2}, {ry:.2}, at=({cx:.2}, {cy:.2})) | fill(\"{}\") | {stroke_clause}\n",
                         reg.hex
                     ));
                 } else {
                     dsl.push_str(&format!(
-                        "{id} = ellipse({rx:.2}, {ry:.2}, at=({cx:.2}, {cy:.2})) | rot({rot_deg:.1}) | fill(\"{}\") | no_stroke()\n",
+                        "{id} = ellipse({rx:.2}, {ry:.2}, at=({cx:.2}, {cy:.2})) | rot({rot_deg:.1}) | fill(\"{}\") | {stroke_clause}\n",
                         reg.hex
                     ));
                 }
@@ -361,11 +398,15 @@ pub fn compile_rgba_to_clipen(
             CompiledGeom::Rect { cx, cy, w: rw, h: rh } => {
                 rects += 1;
                 dsl.push_str(&format!(
-                    "{id} = rect_center({rw:.2}, {rh:.2}, at=({cx:.2}, {cy:.2})) | fill(\"{}\") | no_stroke()\n",
+                    "{id} = rect_center({rw:.2}, {rh:.2}, at=({cx:.2}, {cy:.2})) | fill(\"{}\") | {stroke_clause}\n",
                     reg.hex
                 ));
             }
-            CompiledGeom::Sketch { pts, sharp_poly } => {
+            CompiledGeom::Sketch {
+                pts,
+                corners,
+                sharp_poly,
+            } => {
                 sketches += 1;
                 let pts_str = pts
                     .iter()
@@ -374,12 +415,22 @@ pub fn compile_rgba_to_clipen(
                     .join(",");
                 if *sharp_poly {
                     dsl.push_str(&format!(
-                        "{id} = polyline([{pts_str}], closed=true) | fill(\"{}\") | no_stroke()\n",
+                        "{id} = polyline([{pts_str}], closed=true) | fill(\"{}\") | {stroke_clause}\n",
+                        reg.hex
+                    ));
+                } else if !corners.is_empty() {
+                    let c_str = corners
+                        .iter()
+                        .map(|c| c.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    dsl.push_str(&format!(
+                        "{id} = curve_through([{pts_str}], corners=[{c_str}], closed=true) | fill(\"{}\") | {stroke_clause}\n",
                         reg.hex
                     ));
                 } else {
                     dsl.push_str(&format!(
-                        "{id} = sketch([{pts_str}], tol={:.2}, closed=true) | fill(\"{}\") | no_stroke()\n",
+                        "{id} = sketch([{pts_str}], tol={:.2}, closed=true) | fill(\"{}\") | {stroke_clause}\n",
                         cfg.sketch_tol, reg.hex
                     ));
                 }
@@ -519,10 +570,42 @@ fn classify_or_fit_contour(
     let sharp_poly = simp.len() <= 5
         || has_self_intersection(&simp)
         || has_acute_fold(&simp, -0.45);
+    let corners = if sharp_poly {
+        Vec::new()
+    } else {
+        detect_sharp_corners(&simp, 0.55)
+    };
     CompiledGeom::Sketch {
         pts: simp,
+        corners,
         sharp_poly,
     }
+}
+
+fn detect_sharp_corners(pts: &[(f64, f64)], cos_thresh: f64) -> Vec<usize> {
+    let n = pts.len();
+    if n < 4 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n];
+        let p = pts[i];
+        let nxt = pts[(i + 1) % n];
+        let v1x = p.0 - prev.0;
+        let v1y = p.1 - prev.1;
+        let v2x = nxt.0 - p.0;
+        let v2y = nxt.1 - p.1;
+        let l1 = v1x.hypot(v1y);
+        let l2 = v2x.hypot(v2y);
+        if l1 > 1e-6 && l2 > 1e-6 {
+            let cos_turn = ((v1x * v2x + v1y * v2y) / (l1 * l2)).clamp(-1.0, 1.0);
+            if cos_turn < cos_thresh {
+                out.push(i);
+            }
+        }
+    }
+    out
 }
 
 /// Drops near-duplicate consecutive vertices and degenerate hairpin spikes so cubic Bezier fitting stays SI=0.
@@ -1093,6 +1176,97 @@ fn majority_despeckle(labels: &[u8], w: usize, h: usize, n_colors: usize) -> Vec
         }
     }
     out
+}
+
+/// Absorbs sub-threshold micro-specks and stray chromatic halo/anti-aliasing artifacts
+/// into their majority neighbor label before contour extraction, while protecting
+/// dark ink stipple dots and bright background/highlight glints.
+fn absorb_halo_and_micro_specks(
+    labels: &mut [u8],
+    w: usize,
+    h: usize,
+    bg_idx: usize,
+    ink_idx: Option<usize>,
+    min_area_px: usize,
+    halo_max_px: usize,
+) {
+    let mut visited = vec![false; w * h];
+    let mut stack = Vec::with_capacity(256);
+    let mut neighbor_counts = [0usize; 32];
+
+    for start in 0..(w * h) {
+        let lbl = labels[start];
+        if visited[start] || lbl == u8::MAX {
+            continue;
+        }
+        visited[start] = true;
+        stack.push(start);
+        let mut comp = Vec::new();
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        neighbor_counts.fill(0);
+        let mut total_border = 0usize;
+
+        while let Some(idx) = stack.pop() {
+            comp.push(idx);
+            let x = idx % w;
+            let y = idx / w;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            for (nx, ny) in [
+                (x.wrapping_sub(1), y),
+                (x + 1, y),
+                (x, y.wrapping_sub(1)),
+                (x, y + 1),
+            ] {
+                if nx < w && ny < h {
+                    let nidx = ny * w + nx;
+                    let nlbl = labels[nidx];
+                    if nlbl == lbl {
+                        if !visited[nidx] {
+                            visited[nidx] = true;
+                            stack.push(nidx);
+                        }
+                    } else if (nlbl as usize) < neighbor_counts.len() {
+                        neighbor_counts[nlbl as usize] += 1;
+                        total_border += 1;
+                    }
+                }
+            }
+        }
+
+        if total_border == 0 {
+            continue;
+        }
+        let bw = (max_x - min_x + 1) as f64;
+        let bh = (max_y - min_y + 1) as f64;
+        let aspect = bw.max(bh) / bw.min(bh).max(1.0);
+        let is_protected = lbl as usize == bg_idx || Some(lbl as usize) == ink_idx;
+        let is_micro = comp.len() < min_area_px;
+        let (best_lbl, &best_cnt) = neighbor_counts
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, c)| c)
+            .unwrap();
+        // Only absorb compact stray chromatic halo dots (aspect <= 2.6); never absorb thin elongated hatching/wave strips!
+        let is_chromatic_halo = !is_protected
+            && aspect <= 2.6
+            && comp.len() <= halo_max_px
+            && (best_cnt * 100 / total_border >= 65
+                || ink_idx
+                    .map(|ik| neighbor_counts[ik] * 100 / total_border >= 55)
+                    .unwrap_or(false));
+
+        if is_micro || is_chromatic_halo {
+            for &idx in &comp {
+                labels[idx] = best_lbl as u8;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

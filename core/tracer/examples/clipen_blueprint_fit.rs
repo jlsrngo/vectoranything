@@ -70,6 +70,7 @@ fn main() {
             let ab_h: f64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(300.0);
             let max_colors: usize = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(8);
             let min_area: f64 = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(1.5);
+            let clean_stroke: Option<f64> = args.get(8).and_then(|s| s.parse::<f64>().ok()).filter(|&v| v > 0.0);
             let img = image::open(img_path).expect("open image").to_rgba8();
             let (w, h) = img.dimensions();
             let t0 = std::time::Instant::now();
@@ -78,6 +79,7 @@ fn main() {
                 artboard_h: ab_h,
                 max_colors,
                 min_area_artboard: min_area,
+                clean_stroke_width: clean_stroke,
                 ..Default::default()
             };
             let out = compile_rgba_to_clipen(img.as_raw(), w, h, &cfg);
